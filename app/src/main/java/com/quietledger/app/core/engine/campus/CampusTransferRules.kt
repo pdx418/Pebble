@@ -8,6 +8,11 @@ object CampusTransferRules {
 
     fun isRechargeMerchant(merchant: String): Boolean = rechargeKeywords.any { merchant.contains(it) }
 
+    /** 银行扣款和支付宝付款只在能识别旧账户去向时才按内部转账处理。 */
+    internal fun isLegacyTopUp(merchant: String): Boolean =
+        (legacyDestinations.any(merchant::contains) || "校园卡" in merchant || "圈款" in merchant) &&
+            otherTransfers.none(merchant::contains)
+
     /** 没有启用旧账户时，不能把普通学校消费当成向账外账户转账。 */
     fun requiresLegacyAccount(merchant: String): Boolean =
         legacyDestinations.any(merchant::contains) && otherTransfers.none(merchant::contains)

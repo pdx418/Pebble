@@ -28,7 +28,7 @@ class AlipayAccessibilityConfigTest {
         assertFalse("不得包含智慧东大包名", withoutComments.contains("com.sunyt.testdemo"))
     }
 
-    /** 服务 A 为微信/招行开了手势能力；支付宝侧的只读约束改由 [PaymentAccessibilityConfigTest] 扫描处理器源码守护。 */
+    /** 手势限于主动同步流程，解析和入账层不操作页面。 */
     @Test fun testAlipayHandlerNeverClicks() {
         val handlers = listOf(
             "src/main/java/com/quietledger/app/feature/capture/accessibility/PaymentAccessibilityHandlers.kt",
@@ -36,7 +36,7 @@ class AlipayAccessibilityConfigTest {
         ).map { java.io.File(it) }.first { it.exists() }.readText(Charsets.UTF_8)
         val alipay = handlers.substring(
             handlers.indexOf("class AlipayAccessibilityHandler"),
-            handlers.indexOf("class CmbAccessibilityHandler"),
+            handlers.length,
         )
         listOf("dispatchGesture", "performAction", "RpaGesture").forEach { api ->
             assertFalse("支付宝只读采集不得调用 $api", alipay.contains(api))

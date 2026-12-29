@@ -291,8 +291,9 @@ object WeChatAccessibilityCoordinator {
                 if (row.kind == PaymentKind.REFUND && result.txId > 0L) matchedOrInsertedIds += result.txId
                 if (row.kind == PaymentKind.PAYMENT && result.txId > 0) {
                     val tx = db.transactionDao().findById(result.txId)
-                    if (tx != null && tx.wechatBillKey == null && tx.accountId == wechatAccount(db)?.id &&
-                        tx.type == TxType.EXPENSE && tx.reviewStatus != ReviewStatus.IGNORED) {
+                    if (tx != null && tx.wechatBillKey == null && tx.type == TxType.EXPENSE &&
+                        tx.reviewStatus != ReviewStatus.IGNORED &&
+                        (tx.accountId == wechatAccount(db)?.id || tx.paymentChannel == PayChannel.WECHAT.name)) {
                         check(db.transactionDao().linkPayment(tx.id, tx.paymentChannel, wechatKey = row.dedupHash) == 1)
                     }
                 }
@@ -541,13 +542,14 @@ object WeChatAccessibilityCoordinator {
         }
 
         if (row.kind == PaymentKind.PAYMENT) {
-            val unique = page.none { other ->
+            val peers = page.filter { other ->
                 other !== row && other.kind == row.kind && other.amountCents == row.amountCents &&
-                    other.occurredAt / 60_000L == minute && WeChatCmbMatcher.sameShop(row.title, other.title)
+                    other.occurredAt / 60_000L == minute
             }
-            WeChatCmbMatcher.incomingBill(db, account.id, row, unique)?.let { id ->
+            val unique = peers.none { WeChatCmbMatcher.sameShop(row.title, it.title) }
+            WeChatCmbMatcher.incomingBill(db, account.id, row, unique, peers.isEmpty())?.let { id ->
                 if (id > 0) matchedOrInsertedIds += id
-                return WeChatA11yResult(id, reason = if (id > 0) "招行微信支付已关联" else "微信付款待核对")
+                return WeChatA11yResult(id, reason = if (id > 0) "银行卡微信支付已关联" else "微信付款待核对")
             }
         }
 

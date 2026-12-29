@@ -23,14 +23,11 @@ import com.quietledger.app.feature.capture.accessibility.AlipaySyncReport
 import com.quietledger.app.feature.capture.accessibility.SyncTrace
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
-import com.quietledger.app.feature.capture.accessibility.CmbNodeDriver
 import com.quietledger.app.feature.capture.accessibility.PatrolForeground
-import java.util.concurrent.atomic.AtomicReference
 import com.quietledger.app.feature.capture.accessibility.RpaGesture
 import com.quietledger.app.feature.capture.accessibility.WalletSyncCoordinator
 import com.quietledger.app.feature.capture.accessibility.WeChatAccessibilityHandler
 import com.quietledger.app.feature.capture.accessibility.WeChatNavNavigator
-import com.quietledger.app.feature.capture.accessibility.WeChatDetailReader
 import com.quietledger.app.feature.ledger.common.QuietToastController
 import com.quietledger.app.feature.ledger.common.ToastTone
 import kotlinx.coroutines.CoroutineScope
@@ -44,13 +41,13 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.yield
 
 /**
- * 服务 A（微信 / 支付宝 / 招行采集，沿用屏幕朗读命名空间）：
+ * 无障碍服务只处理微信与支付宝。银行卡由独立的通知监听服务处理。
  *
  * 按 `event.packageName` 路由给独立纯 Kotlin Handler：
  * - 第 3 层账单列表页仅在主动点击「同步」巡检（[isActiveBillSyncFor]）时抓取；平时浏览账单/年报/月报绝不触发；
  * - 微信平时保留第 2 层实时旁听（`handlePassiveScreen` + `handleToast`），保障收/发红包、转账与支付页识别；
  * - 支付宝只在主动同步时读取列表，按需打开账单详情核对付款方式和订单号；
- * - XML `packageNames` 收窄到 `com.tencent.mm,com.eg.android.AlipayGphone,cmb.pb`；
+ * - XML 订阅范围仅包含上述两个应用；
  * - 落库统一通过各 Handler 走 `UnifiedLedgerWriter` 串行互斥管线。
  */
 class SelectToSpeakService : AccessibilityService() {
@@ -60,7 +57,7 @@ class SelectToSpeakService : AccessibilityService() {
 
     private val wechatHandler = WeChatAccessibilityHandler()
     private val wechatQueue = Mutex()
-    @Volatile private var wechatDetails: WeChatDetailReader? = null
+    @Volatile private var wechatSession: Any? = null
 
     // 先在事件回调内排队，再切到 IO。收银台、顶部提示和返回聊天不能被不同线程打乱顺序。
     private fun dispatchWeChat(block: suspend () -> Unit) {
@@ -99,7 +96,6 @@ class SelectToSpeakService : AccessibilityService() {
             }
         }
     }
-    private val cmbDriver = AtomicReference<CmbNodeDriver?>()
 
     private var lastContentAt = 0L
     private var pendingScan: Runnable? = null
@@ -137,13 +133,6 @@ class SelectToSpeakService : AccessibilityService() {
         billCurrent = this
     }
 
-    internal fun beginCmbQuery(driver: CmbNodeDriver): Boolean =
-        billCurrent === this && cmbDriver.compareAndSet(null, driver)
-
-    internal fun endCmbQuery(driver: CmbNodeDriver) {
-        cmbDriver.compareAndSet(driver, null)
-    }
-
     /** 主动同步入口登记回调：等待目标账单页并累计本轮新增条数；支持切出中止与顺带抓取微信钱包余额。 */
     fun preparePatrol(
         timeoutMs: Long = PATROL_TIMEOUT_MS,
@@ -155,7 +144,7 @@ class SelectToSpeakService : AccessibilityService() {
         onDone: (Int) -> Unit = {},
     ) {
         clearAlipay()
-        wechatDetails = if (expectedForegroundPackage == PackageWhitelist.WECHAT) WeChatDetailReader() else null
+        wechatSession = if (expectedForegroundPackage == PackageWhitelist.WECHAT) Any() else null
         if (expectedForegroundPackage == PackageWhitelist.ALIPAY) {
             alipayPatrol = AlipayPatrol(maxBillScrolls.coerceAtLeast(0)).also {
                 it.incremental = AlipayIncremental(getSharedPreferences("alipay_sync", MODE_PRIVATE), deepSync)
@@ -240,7 +229,7 @@ class SelectToSpeakService : AccessibilityService() {
             onPatrolFinished = null
             onPatrolSummaryFinished = null
         }
-        wechatDetails = null
+        wechatSession = null
         val expectedPkg = patrolExpectedPackage
         val alipayReport = alipayPatrol?.report
         clearAlipay()
@@ -287,7 +276,6 @@ class SelectToSpeakService : AccessibilityService() {
         val label = when (expectedPkg) {
             PackageWhitelist.WECHAT -> "微信"
             PackageWhitelist.ALIPAY -> "支付宝"
-            PackageWhitelist.CMB -> "招商银行"
             else -> "应用"
         }
         val count = patrolInsertedCount
@@ -302,7 +290,6 @@ class SelectToSpeakService : AccessibilityService() {
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         val pkg = event?.packageName?.toString() ?: return
-        if (pkg == PackageWhitelist.CMB) cmbDriver.get()?.observe(event)
         val expectedPkg = patrolExpectedPackage
         if (hasPendingPatrol() &&
             enteredExpectedPackage &&
@@ -312,13 +299,7 @@ class SelectToSpeakService : AccessibilityService() {
             abortPatrolByUserLeave(expectedPkg)
             return
         }
-        if (pkg != PackageWhitelist.WECHAT &&
-            pkg != PackageWhitelist.ALIPAY &&
-            pkg != PackageWhitelist.CMB
-        ) {
-            return
-        }
-        if (pkg == PackageWhitelist.WECHAT && wechatDetails?.busy == true) return
+        if (pkg != PackageWhitelist.WECHAT && pkg != PackageWhitelist.ALIPAY) return
         val eventType = event.eventType
         if (eventType == AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED) {
             if (pkg == PackageWhitelist.WECHAT) {
@@ -345,10 +326,8 @@ class SelectToSpeakService : AccessibilityService() {
                 PackageWhitelist.WECHAT -> dispatchWeChat { wechatHandler.onWindowStateChanged() }
             }
         }
-        // 支付宝第 3 层仅在主动点击同步时抓取；招行主动同步独立读取交易查询节点，二者非巡检态均不抓节点树。
-        if (pkg == PackageWhitelist.CMB || (pkg == PackageWhitelist.ALIPAY && !isActiveBillSyncFor(pkg))) {
-            return
-        }
+        // 支付宝只在用户发起的一轮同步内读取。
+        if (pkg == PackageWhitelist.ALIPAY && !isActiveBillSyncFor(pkg)) return
         val isScrolled = eventType == AccessibilityEvent.TYPE_VIEW_SCROLLED
         lastContentAt = System.currentTimeMillis()
         pendingScan?.let(handler::removeCallbacks)
@@ -383,7 +362,6 @@ class SelectToSpeakService : AccessibilityService() {
 
         when (pkg) {
             PackageWhitelist.WECHAT -> {
-                if (wechatDetails?.busy == true) return
                 val texts = runCatching { labels(root, pkg) }.getOrDefault(emptyList())
                 handleWeChatTexts(db, root, texts, isScrolled, now)
             }
@@ -392,7 +370,6 @@ class SelectToSpeakService : AccessibilityService() {
                 val texts = runCatching { labels(root, pkg) }.getOrDefault(emptyList())
                 handleAlipayTexts(db, texts, isScrolled, now)
             }
-            PackageWhitelist.CMB -> Unit
         }
     }
 
@@ -405,7 +382,7 @@ class SelectToSpeakService : AccessibilityService() {
         onDone: (() -> Unit)? = null,
     ) {
         val activeBillSync = isActiveBillSyncFor(PackageWhitelist.WECHAT)
-        val details = wechatDetails
+        val session = wechatSession
         if (texts.isEmpty()) {
             if (autoNavigatePackage == PackageWhitelist.WECHAT && !reachedBillPage && hasPendingPatrol()) {
                 scheduleNavPoll(NAV_TRANSITION_POLL_MS)
@@ -453,7 +430,7 @@ class SelectToSpeakService : AccessibilityService() {
         }
         dispatchWeChat {
             try {
-                if (details != null && details !== wechatDetails) return@dispatchWeChat
+                if (session != null && session !== wechatSession) return@dispatchWeChat
                 val stats = runCatching {
                     if (isBillPage) {
                         // 第 3 层账单列表页仅在用户主动点击同步时抓取；平时自己看账单不自动写入。
@@ -474,30 +451,15 @@ class SelectToSpeakService : AccessibilityService() {
                 }.onFailure { Log.w(TAG, "wechat capture failed: ${it.javaClass.simpleName}") }
                     .getOrDefault(WeChatAccessibilityHandler.ScreenCaptureStats(0, 0))
                 if (isBillPage && activeBillSync) {
-                    val checked = if (details != null && root != null && stats.parsedRows > 0) {
-                        try {
-                            details.check(db, texts, now, this@SelectToSpeakService) { details === wechatDetails }
-                        } catch (cancelled: CancellationException) {
-                            throw cancelled
-                        } catch (_: Exception) {
-                            WeChatDetailReader.Result(0, false)
-                        }
-                    } else WeChatDetailReader.Result(0, true)
-                    if (details !== wechatDetails) return@dispatchWeChat
-                    val added = stats.inserted + checked.added
-                    if (!checked.onList) {
-                        handler.post {
-                            if (details !== wechatDetails) return@post
-                            patrolInsertedCount += added
-                            finishPatrolIfPending(true, "微信账单页已变化，未确认的付款已留在收件箱")
-                        }
-                    } else if (!billDeepSync && stats.parsedRows >= 2 && added == 0) {
+                    if (session !== wechatSession) return@dispatchWeChat
+                    val added = stats.inserted
+                    if (!billDeepSync && stats.parsedRows >= 2 && added == 0) {
                         Log.i(TAG, "wechat bill whole screen 0 inserted (parsed=${stats.parsedRows}), early stop")
                         handler.post {
-                            if (details === wechatDetails) finishPatrolIfPending()
+                            if (session === wechatSession) finishPatrolIfPending()
                         }
                     } else if (billScrollRemaining > 0) {
-                        scheduleNextBillScroll(PackageWhitelist.WECHAT, added, details)
+                        scheduleNextBillScroll(PackageWhitelist.WECHAT, added, session)
                     } else {
                         onPatrolProgress(added, forceSettle = true)
                     }
@@ -646,9 +608,9 @@ class SelectToSpeakService : AccessibilityService() {
         return AccessibilityNodes.clickClickableAncestor(hit)
     }
 
-    private fun scheduleNextBillScroll(pkg: String, added: Int, details: WeChatDetailReader?) {
+    private fun scheduleNextBillScroll(pkg: String, added: Int, session: Any?) {
         handler.post {
-            if (!hasPendingPatrol() || details !== wechatDetails || details?.busy == true) return@post
+            if (!hasPendingPatrol() || session !== wechatSession) return@post
             if (added > 0) patrolInsertedCount += added
             if (billScrollRemaining <= 0) {
                 onPatrolProgress(0, forceSettle = true)
@@ -683,13 +645,11 @@ class SelectToSpeakService : AccessibilityService() {
         AccessibilityNodes.collectLabelsWithWindowFallback(this, root, MAX_TREE_DEPTH, MAX_TREE_NODES, expectedPackage)
 
     override fun onInterrupt() {
-        if (wechatDetails != null) finishPatrolIfPending(true, "微信同步已中止")
-        cmbDriver.get()?.interrupt()
+        if (wechatSession != null) finishPatrolIfPending(true, "微信同步已中止")
     }
 
     override fun onUnbind(intent: Intent?): Boolean {
-        cmbDriver.getAndSet(null)?.interrupt()
-        wechatDetails = null
+        wechatSession = null
         clearAlipay()
         pendingScan?.let(handler::removeCallbacks)
         handler.removeCallbacks(timeoutRunnable)
@@ -704,8 +664,7 @@ class SelectToSpeakService : AccessibilityService() {
     }
 
     override fun onDestroy() {
-        cmbDriver.getAndSet(null)?.interrupt()
-        wechatDetails = null
+        wechatSession = null
         clearAlipay()
         pendingScan?.let(handler::removeCallbacks)
         handler.removeCallbacks(timeoutRunnable)

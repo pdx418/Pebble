@@ -318,7 +318,7 @@ class Iteration6FeatureAndGuardTest {
     fun walletSyncTimeoutsPreserveSingleAndBatchLimits() {
         assertEquals(22_000L, WalletSyncCoordinator.SINGLE_STEP_TIMEOUT_MS)
         assertEquals(32_000L, WalletSyncCoordinator.ONE_TAP_STEP_TIMEOUT_MS)
-        assertEquals(120_000L, WalletSyncCoordinator.CMB_QUERY_TIMEOUT_MS)
+        assertEquals(2, WalletSyncCoordinator.ONE_TAP_TARGETS.size)
     }
 
     @Test

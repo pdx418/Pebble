@@ -355,7 +355,7 @@ private fun TextLinkHitArea(
     }
 }
 
-/** 一键顺序同步四端入口：48×48 无水波纹热区 + 内层圆角缩放。 */
+/** 一键顺序同步微信和支付宝的入口：48×48 无水波纹热区 + 内层圆角缩放。 */
 @Composable private fun SyncAllEntry(onSyncAll: () -> Unit) =
     TextLinkHitArea(text = stringResource(R.string.wallet_sync), contentDesc = "一键同步", onClick = onSyncAll)
 
@@ -536,9 +536,7 @@ fun WalletGrid(
                     if (wallet == null) {
                         AddBankCardGridTile(onClick = { onAddBankCard?.invoke() }, modifier = Modifier.weight(1f))
                     } else {
-                        val allowDeepSync = wallet.syncTarget == com.quietledger.app.feature.capture.accessibility.WalletSyncTarget.BANK_CARD ||
-                            wallet.syncTarget == com.quietledger.app.feature.capture.accessibility.WalletSyncTarget.WECHAT ||
-                            wallet.syncTarget == com.quietledger.app.feature.capture.accessibility.WalletSyncTarget.ALIPAY
+                        val allowDeepSync = wallet.syncTarget != null
                         WalletCard(
                             wallet = wallet,
                             isSyncing = syncingId == wallet.accountId,

@@ -67,6 +67,7 @@ data class DuplicateCard(
     val fundingAccounts: List<Pair<Long, String>> = emptyList(),
     val accountReview: Boolean = alipay,
     val wechatFunding: Boolean = false,
+    val refundRequiresOrigin: Boolean = false,
 )
 
 data class InboxUiState(
@@ -480,10 +481,12 @@ class InboxViewModel(
                 }
                 return@map card.copy(aaRefund = plan, pendingLabel = "AA 退款待核对", syncNote = summary)
             }
-            val syncSource = when (accountEntities.firstOrNull { it.id == entity.accountId }?.type) {
-                AccountType.WECHAT_BALANCE -> "微信同步"
-                AccountType.ALIPAY_BALANCE -> "支付宝同步"
-                else -> "招行同步"
+            val accountType = accountEntities.firstOrNull { it.id == entity.accountId }?.type
+            val syncSource = when {
+                entity.alipayBillKey != null || accountType == AccountType.ALIPAY_BALANCE -> "支付宝同步"
+                entity.wechatBillKey != null || accountType == AccountType.WECHAT_BALANCE -> "微信同步"
+                entity.cmbBillKey != null || entity.dedupHash.startsWith("cmbq:") -> "历史银行账单"
+                else -> "银行卡通知"
             }
             when (entity.syncKind) {
                 "NEW", "DATE" -> card.copy(syncLabel = "新增账单", sourceLabel = syncSource,
@@ -499,9 +502,12 @@ class InboxViewModel(
         val conflicts = reviews.map { review ->
             val account = accountEntities.find { it.id == review.accountId }
             if (AccountRefundLedger.isRefundReview(review.dedupHash)) {
+                val needsOrigin = AccountRefundLedger.requiresRefundOrigin(review)
+                val label = if (needsOrigin) "微信 · 待确认退款账户" else account?.name.orEmpty()
                 return@map DuplicateCard(review.dedupHash, review.merchantRaw,
-                    "${account?.name.orEmpty()} · ${fmt.format(Instant.ofEpochMilli(review.occurredAt).atZone(zone))}",
-                    Money.formatSigned(review.amountCents, TxType.INCOME), emptyList(), refund = true, refundCents = review.amountCents)
+                    "$label · ${fmt.format(Instant.ofEpochMilli(review.occurredAt).atZone(zone))}",
+                    Money.formatSigned(review.amountCents, TxType.INCOME), emptyList(), refund = true,
+                    refundCents = review.amountCents, refundRequiresOrigin = needsOrigin)
             }
             val wallet = WalletNotificationGuard.owns(review.dedupHash)
             val wechatFunding = review.fundingHint == WeChatCmbMatcher.BILL_REVIEW ||

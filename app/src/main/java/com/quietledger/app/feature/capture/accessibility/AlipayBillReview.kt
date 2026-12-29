@@ -111,7 +111,7 @@ internal object AlipayBillReview {
                 val targetKey = when {
                     recharge -> "ALIPAY_BALANCE"
                     review.isCredit -> null
-                    CampusTransferRules.isRechargeMerchant(merchant) -> "NEU_CAMPUS"
+                    CampusTransferRules.isLegacyTopUp(merchant) -> "NEU_CAMPUS"
                     TransferRules.classifyType(merchant, false) == TxType.TRANSFER -> TransferRules.inferCounterpartAccountKey(merchant)
                     else -> null
                 }

@@ -1,8 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
-  服务 A（微信 / 支付宝 / 招行采集，沿用屏幕朗读命名空间 `SelectToSpeakService`）：
-  - `android:packageNames` 收窄到微信、支付宝、招商银行三包，避免系统高频事件唤醒耗电。
-  - 手势用于微信钱包导航、支付宝账单翻页和招行交易查询。
+    微信与支付宝账单同步。手势仅用于钱包导航、列表翻页和支付宝账单核对。
+    银行通知由独立的通知监听服务处理。
   - `flagIncludeNotImportantViews` 必需：各端账单与支付成功页均存在 WebView / 自绘节点。
 -->
 <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
@@ -13,4 +12,4 @@
     android:canPerformGestures="true"
     android:canRetrieveWindowContent="true"
     android:notificationTimeout="50"
-    android:packageNames="com.tencent.mm,com.eg.android.AlipayGphone,cmb.pb" />
+    android:packageNames="com.tencent.mm,com.eg.android.AlipayGphone" />

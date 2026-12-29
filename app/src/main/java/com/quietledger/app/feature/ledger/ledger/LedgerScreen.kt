@@ -1593,7 +1593,7 @@ private fun FlattenedDayTransactionRow(
             Spacer(Modifier.height(5.dp))
             QuietLedgerText(
                 if (active) "本月暂未记录消费，新账单将自动汇总到这里"
-                else "开启自动采集后，招行、微信与支付宝会自动汇总到这里",
+                else "可开启通知识别银行卡动账，或同步微信和支付宝账单",
                 token = TypeTokens.footnote, color = colors.labelSecondary, maxLines = 2, overflow = TextOverflow.Ellipsis,
             )
             Spacer(Modifier.height(16.dp))

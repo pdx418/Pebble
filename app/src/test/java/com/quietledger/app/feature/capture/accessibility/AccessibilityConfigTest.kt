@@ -70,7 +70,7 @@ class AccessibilityConfigTest {
         assertFalse(listener.exported)
     }
 
-    @Test fun billServiceIsRestrictedToExactlyThreePackages() {
+    @Test fun billServiceIsRestrictedToWeChatAndAlipay() {
         val bill = info.services.orEmpty().single { it.permission == Manifest.permission.BIND_ACCESSIBILITY_SERVICE }
         val id = bill.metaData.getInt("android.accessibilityservice")
         app.resources.getXml(id).use { xml ->
@@ -78,7 +78,7 @@ class AccessibilityConfigTest {
                 check(xml.eventType != org.xmlpull.v1.XmlPullParser.END_DOCUMENT)
             }
             fun attr(key: String) = xml.getAttributeValue("http://schemas.android.com/apk/res/android", key)
-            assertEquals(setOf("com.tencent.mm", "com.eg.android.AlipayGphone", "cmb.pb"),
+            assertEquals(setOf("com.tencent.mm", "com.eg.android.AlipayGphone"),
                 attr("packageNames").split(",").toSet())
             assertEquals("true", attr("canRetrieveWindowContent"))
             assertEquals("true", attr("canPerformGestures"))

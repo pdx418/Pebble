@@ -23,6 +23,7 @@ object AlipayCmbCrossMerger {
 
     const val WINDOW_MS: Long = TimeWindows.TRANSFER_WINDOW_MS // 120_000L (±2 分钟)
     private const val ALIPAY_KEY = "ALIPAY_BALANCE"
+    internal const val CALIBRATED = "ALIPAY_CALIBRATED"
     internal fun cardMatches(card: AccountEntity, funding: AlipayFunding): Boolean {
         if (!BankCardLookup.isEnabledBankCard(card)) return false
         if (funding.last4.isNotEmpty() && card.cardLast4 != funding.last4) return false
@@ -103,7 +104,7 @@ object AlipayCmbCrossMerger {
 
         // 原子回滚支付宝余额 +X，扣减招行余额 -X；若迁移后为内部转账且有目标账户（如校园卡），同步给目标账户 +X
         if (target.balanceApplied) {
-            db.accountDao().applyBalanceDelta(alipay.id, amountCents, nowMillis)
+            if (target.paymentChannel != CALIBRATED) db.accountDao().applyBalanceDelta(alipay.id, amountCents, nowMillis)
             db.accountDao().applyBalanceDelta(cmbAccountId, -amountCents, nowMillis)
             if (incomingType == TxType.TRANSFER && incomingTargetAccountId != null) {
                 db.accountDao().applyBalanceDelta(incomingTargetAccountId, amountCents, nowMillis)
@@ -123,6 +124,9 @@ object AlipayCmbCrossMerger {
             enrichmentState = newEnrichment,
             mergedRolesMask = mergedRoles,
         )
+        if (target.paymentChannel == CALIBRATED) {
+            check(db.transactionDao().linkPayment(target.id, "ALIPAY") == 1)
+        }
 
         if (incomingType == TxType.TRANSFER) {
             db.transactionDao().updateClassification(

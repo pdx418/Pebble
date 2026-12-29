@@ -316,7 +316,7 @@ class AlipayBillWriterTest {
     }
 
     @Test fun clippedOrInterruptedPageCannotAdvanceIncrementalScan() = runBlocking {
-        prepareAccounts()
+        val (wallet, bank) = prepareAccounts()
         val prefs = appContext.getSharedPreferences("test_incomplete", Context.MODE_PRIVATE)
         val now = AlipayPayment.parseTime("2026-12-27 14:10:10")!!
         val labels = listOf("全部", "2026年12月", "书店", "-12.00", "支出12.00元", "12-01", "23:59")
@@ -328,11 +328,84 @@ class AlipayBillWriterTest {
         assertFalse(prefs.contains("completeAt"))
         val retry = run.scan(db, labels, now, rulesJson, true) { identified(it).payment }
         assertEquals(0, retry.fresh)
-        assertEquals(1, retry.outcome.held)
+        assertEquals(0, retry.outcome.held)
+        assertEquals(1, retry.outcome.inserted)
+        assertEquals(bank, db.transactionDao().findBetween(0, now).single().accountId)
+        assertEquals(8800L, db.accountDao().findById(bank)!!.balanceCents)
+        assertEquals(10000L, db.accountDao().findById(wallet)!!.balanceCents)
         run.finish(AlipaySyncReport(partial = true), now)
         assertFalse(prefs.contains("completeAt"))
     }
 
+    @Test fun lateCmbAndAlipayNoticesAfterVerifiedCardOrderDoNotSpendTwice() = runBlocking {
+        val (wallet, bank) = prepareAccounts()
+        val row = bill()
+        val order = identified(row, name = row.merchantRaw, seconds = 12)
+        assertEquals(1, AlipayBillWriter.write(db, listOf(order), rulesJson).inserted)
+        val dao = db.transactionDao()
+        val original = dao.findByAlipayBill(order.billKey)!!
+        assertEquals(bank, original.accountId)
+        val intent = PaymentIntent(PayChannel.ALIPAY, PaymentKind.PAYMENT, row.amountCents, row.merchantRaw,
+            "", row.occurredAt + 65_000L, PackageWhitelist.ALIPAY)
+        repeat(2) { SingleSourceLedger.recordIntent(db, intent, rulesJson) }
+        repeat(2) { bankDebit(row.copy(occurredAt = row.occurredAt + 22_000L), "支付宝-青竹书店") }
+        assertEquals(0, AlipayBillWriter.write(db, listOf(order), rulesJson).inserted)
+        assertEquals(original.id, dao.findBetween(0, pageAt).single().id)
+        assertEquals(8800L, db.accountDao().findById(bank)!!.balanceCents)
+        assertEquals(10000L, db.accountDao().findById(wallet)!!.balanceCents)
+        assertTrue(dao.reviews().isEmpty())
+    }
+
+    @Test fun verifiedCmbOrderKeepsExplicitBalanceAndOtherChannelPurchasesSeparate() = runBlocking {
+        val (wallet, bank) = prepareAccounts()
+        val row = bill()
+        val fromWallet = walletNotice(row)!!
+        bankDebit(row, "财付通-微信支付-青竹书店")
+        val order = identified(row, name = row.merchantRaw, seconds = 31)
+        assertEquals(1, AlipayBillWriter.write(db, listOf(order), rulesJson).inserted)
+        val dao = db.transactionDao()
+        assertEquals(wallet, dao.findById(fromWallet.id)!!.accountId)
+        assertEquals(bank, dao.findByAlipayBill(order.billKey)!!.accountId)
+        assertEquals(3, dao.count())
+        assertEquals(7600L, db.accountDao().findById(bank)!!.balanceCents)
+        assertEquals(8800L, db.accountDao().findById(wallet)!!.balanceCents)
+        assertTrue(dao.reviews().isEmpty())
+    }
+
+    @Test fun disabledCardIsRetriedOnReactivationWithoutReopeningBoundOrders() = runBlocking {
+        val (wallet, bank) = prepareAccounts()
+        db.accountDao().setEnabled(bank, false)
+        val prefs = appContext.getSharedPreferences("test_bank_refresh", Context.MODE_PRIVATE)
+        val now = AlipayPayment.parseTime("2026-12-27 14:10:10")!!
+        val labels = listOf("全部", "2026年12月") + (1..4).flatMap {
+            listOf("青竹书店$it", "-12.00", "支出12.00元", "购物", "12-0" + (5 - it), "10:31")
+        }
+        val clicks = mutableListOf<Int>()
+        suspend fun scan() {
+            val sync = AlipayIncremental(prefs, false)
+            sync.scan(db, labels, now, rulesJson, true) { row ->
+                val n = row.merchantRaw.last().digitToInt()
+                clicks += n
+                identified(row, n + 2, method = if (n == 2) "招商银行(4601)" else "余额").payment
+            }
+            assertEquals(null, sync.finish(AlipaySyncReport(), now))
+        }
+        scan()
+        assertEquals(1, db.transactionDao().reviews().size)
+        clicks.clear()
+        scan()
+        assertTrue(clicks.isEmpty())
+        db.accountDao().setEnabled(bank, true)
+        scan()
+        assertEquals(listOf(2), clicks)
+        assertEquals(4, db.transactionDao().count())
+        assertTrue(db.transactionDao().reviews().isEmpty())
+        assertEquals(8800L, db.accountDao().findById(bank)!!.balanceCents)
+        assertEquals(6400L, db.accountDao().findById(wallet)!!.balanceCents)
+        clicks.clear()
+        scan()
+        assertTrue(clicks.isEmpty())
+    }
     @Test fun mergedBankBillSurvivesDisableAndRescan() = runBlocking {
         val (wallet, bank) = prepareAccounts()
         val row = bill()
@@ -863,5 +936,82 @@ class AlipayBillWriterTest {
         val outC = AlipayBillWriter.write(db, listOf(alipayCredit), rulesJson, t3 + 20_000L)
         assertEquals(0, outC.inserted)
         assertEquals(1, outC.skipped)
+    }
+
+    @Test fun verifiedCardTopUpHonorsLegacyDestinationButAirtimeIsAnExpense() = runBlocking {
+        checkCardTopUp(notificationsFirst = false)
+    }
+
+    @Test fun bankFirstUsesSameDestinationForTopUpAndAirtime() = runBlocking {
+        checkCardTopUp(notificationsFirst = true)
+    }
+
+    private suspend fun checkCardTopUp(notificationsFirst: Boolean) {
+        val (wallet, bank) = prepareAccounts()
+        val campus = db.accountDao().findByAccountKey("NEU_CAMPUS")!!.id
+        db.accountDao().updateBalance(campus, 500L, pageAt)
+        val topUp = identified(bill(time = "12:05").copy(merchantRaw = "校园卡充值"), 5, "校园卡充值", seconds = 12)
+        val phone = identified(bill(time = "12:18").copy(merchantRaw = "手机话费充值"), 6, "手机话费充值", seconds = 30)
+        suspend fun notices() {
+            bankDebit(topUp, "支付宝-校园卡充值")
+            bankDebit(phone, "支付宝-手机话费充值")
+        }
+        if (notificationsFirst) notices()
+        val result = AlipayBillWriter.write(db, listOf(topUp, phone), rulesJson)
+        assertEquals(if (notificationsFirst) 0 else 2, result.inserted)
+        assertEquals(if (notificationsFirst) 2 else 0, result.linked)
+        if (!notificationsFirst) notices()
+        assertEquals(0, AlipayBillWriter.write(db, listOf(phone, topUp), rulesJson).inserted)
+        assertEquals(2, db.transactionDao().count())
+        assertTrue(db.transactionDao().reviews().isEmpty())
+        val transfer = db.transactionDao().findByAlipayBill(topUp.billKey)!!
+        assertEquals(TxType.TRANSFER, transfer.type)
+        assertEquals(0L, transfer.effectiveAmountCents)
+        assertEquals(campus, transfer.targetAccountId)
+        val expense = db.transactionDao().findByAlipayBill(phone.billKey)!!
+        assertEquals(TxType.EXPENSE, expense.type)
+        assertEquals(1200L, expense.effectiveAmountCents)
+        assertEquals(null, expense.targetAccountId)
+        assertEquals(7600L, db.accountDao().findById(bank)!!.balanceCents)
+        assertEquals(1700L, db.accountDao().findById(campus)!!.balanceCents)
+        assertEquals(10000L, db.accountDao().findById(wallet)!!.balanceCents)
+    }
+
+    @Test fun cmbAfterCalibrationPreservesWalletAndCanStillBindAlipayOrder() = runBlocking {
+        val (wallet, bank) = prepareAccounts()
+        val row = bill()
+        val intent = PaymentIntent(PayChannel.ALIPAY, PaymentKind.PAYMENT, row.amountCents, row.merchantRaw,
+            "", row.occurredAt + 5_000L, PackageWhitelist.ALIPAY)
+        val original = SingleSourceLedger.recordIntent(db, intent, rulesJson)!!
+        assertEquals(8800L, db.accountDao().findById(wallet)!!.balanceCents)
+        db.accountDao().updateBalance(wallet, 9100L, row.occurredAt + 8_000L)
+        bankDebit(row, "支付宝-青竹书店")
+        assertEquals(9100L, db.accountDao().findById(wallet)!!.balanceCents)
+        val order = identified(row, name = row.merchantRaw, seconds = 12)
+        assertEquals(1, AlipayBillWriter.write(db, listOf(order), rulesJson).linked)
+        val linked = db.transactionDao().findByAlipayBill(order.billKey)!!
+        assertEquals(original.id, linked.id)
+        assertEquals(bank, linked.accountId)
+        assertEquals(8800L, db.accountDao().findById(bank)!!.balanceCents)
+        assertEquals(9100L, db.accountDao().findById(wallet)!!.balanceCents)
+        assertEquals(1, db.transactionDao().count())
+    }
+
+    @Test fun cmbChannelPlaceholderGetsMerchantFromVerifiedAlipayAndKeepsBudget() = runBlocking {
+        val (wallet, bank) = prepareAccounts()
+        val row = bill()
+        val dao = db.transactionDao()
+        bankDebit(row, "支付宝-商户")
+        val before = dao.findBetween(0, pageAt).single()
+        dao.setBudget(before.id, before.monthlySpread, true, true)
+        val order = identified(row, name = "青竹书店", seconds = 42)
+        assertEquals(1, AlipayBillWriter.write(db, listOf(order), rulesJson).linked)
+        val enriched = dao.findByAlipayBill(order.billKey)!!
+        assertEquals(before.id, enriched.id)
+        assertEquals("青竹书店", enriched.merchantRaw)
+        assertTrue(enriched.excludeFromBudget && enriched.budgetLocked)
+        assertEquals(8800L, db.accountDao().findById(bank)!!.balanceCents)
+        assertEquals(10000L, db.accountDao().findById(wallet)!!.balanceCents)
+        assertEquals(1, dao.count())
     }
 }

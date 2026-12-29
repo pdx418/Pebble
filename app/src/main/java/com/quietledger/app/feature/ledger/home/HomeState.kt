@@ -13,7 +13,6 @@ import com.quietledger.app.core.model.Account; import com.quietledger.app.core.m
 import com.quietledger.app.core.model.AccountType; import com.quietledger.app.core.model.BudgetConfig
 import com.quietledger.app.core.model.LedgerZone; import com.quietledger.app.core.model.ReviewStatus
 import com.quietledger.app.core.model.Transaction; import com.quietledger.app.core.model.TxType
-import com.quietledger.app.core.database.BankCardLookup
 import com.quietledger.app.feature.capture.accessibility.WalletSyncCoordinator
 import com.quietledger.app.feature.capture.accessibility.WalletSyncTarget
 import com.quietledger.app.feature.ledger.common.LiabilityWallet
@@ -135,8 +134,7 @@ object HomePresenter {
         val byId = accounts.associateBy { it.id }
         val enabledAssets = accounts.filter { it.isEnabled && it.kind == AccountKind.ASSET }.sortedBy { it.id }
         val rawBankCardModels = enabledAssets.filter { it.type == AccountType.BANK_CARD }.map {
-            WalletCardModel(it.id, it.name, it.balanceCents, it.type.name, subtitleOf(it), isCampus = false,
-                syncTarget = if (BankCardLookup.isCmbBankCard(it)) WalletSyncTarget.BANK_CARD else null)
+            WalletCardModel(it.id, it.name, it.balanceCents, it.type.name, subtitleOf(it), isCampus = false)
         }
         val bankCardModels = BankCardOrderStore.sortCards(rawBankCardModels, bankCardOrder)
         val otherWalletModels = enabledAssets.filter { it.type != AccountType.BANK_CARD }.map {
@@ -183,7 +181,6 @@ object HomePresenter {
                         ),
                         isCampus = false,
                         isBankSummary = true,
-                        syncTarget = bankCardModels.firstNotNullOfOrNull { it.syncTarget },
                     ),
                 )
             } else {
@@ -390,7 +387,6 @@ class HomeViewModel(
                     QuietToastController.show(if (target == WalletSyncTarget.ALIPAY) "正在深度核对支付宝账单…" else "正在深度补账，将完整翻页检查漏单…")
                 } else {
                     syncHintFlow.value = when (target) {
-                        WalletSyncTarget.BANK_CARD -> "正在查询招行交易，请按招行提示完成验证"
                         WalletSyncTarget.WECHAT -> "正在自动同步微信账单…"
                         else -> "正在同步${target.label}…"
                     }

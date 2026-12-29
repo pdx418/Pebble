@@ -1,6 +1,7 @@
 package com.quietledger.app.feature.capture
 
 import com.quietledger.app.core.database.AppDatabase
+import com.quietledger.app.core.database.BankCardLookup
 import com.quietledger.app.core.database.entity.SyncReviewEntity
 import com.quietledger.app.core.database.entity.TransactionEntity
 import com.quietledger.app.core.engine.classify.MerchantNormalizer
@@ -17,9 +18,10 @@ import com.quietledger.app.core.model.EnrichmentState
 import com.quietledger.app.core.model.ReviewStatus
 import com.quietledger.app.core.model.TimeWindows
 import com.quietledger.app.core.model.TxType
+import com.quietledger.app.feature.capture.accessibility.AlipayOrderMatcher
 import kotlin.math.abs
 
-/** 金额和时间只缩小范围。只认实际收到的银行通知，不能把任意手工银行卡支出当作付款证据。 */
+/** 金额和时间只缩小范围，必须有银行卡通知或已核实的支付宝订单才能自动关联。 */
 internal object BankWalletMatcher {
     const val REVIEW_HINT = "银行卡通知待核对"
     private const val WECHAT_BALANCE = "微信零钱"
@@ -45,7 +47,9 @@ internal object BankWalletMatcher {
         val same = AlipayCmbCrossMerger.sameMerchant(tx.merchantRaw, other)
         val incomplete = AlipayCmbCrossMerger.isPlaceholderMerchant(tx.merchantRaw) ||
             AlipayCmbCrossMerger.isPlaceholderMerchant(other)
-        val immediate = abs(at - tx.occurredAt) <= CmbNotificationGuard.WINDOW_MS
+        val sameBillMinute = wallet == PayChannel.WECHAT && tx.wechatBillKey != null &&
+            tx.occurredAt / 60_000L == at / 60_000L
+        val immediate = sameBillMinute || abs(at - tx.occurredAt) <= CmbNotificationGuard.WINDOW_MS
         if (same || (bankChannel == wallet && incomplete && immediate)) return Candidate(tx, true)
         // 同一渠道的公司全称和门店名可能完全不同。延迟送达时保留核对机会，不能再扣一遍。
         if (incomplete || bankChannel == wallet) return Candidate(tx, false)
@@ -69,6 +73,8 @@ internal object BankWalletMatcher {
             if (tx.type != TxType.EXPENSE || tx.id in fixed || tx.paymentChannel == WeChatCmbMatcher.BALANCE || tx.alipayBillKey != null ||
                 tx.mergedRolesMask and roles == 0 || tx.mergedRolesMask and CaptureRole.BANK_NOTIFY.bit != 0 ||
                 tx.categoryId == PaymentIntent.SOCIAL_TRANSFER) return@mapNotNull null
+            if (wallet == PayChannel.WECHAT && tx.wechatBillKey != null &&
+                tx.occurredAt / 60_000L != event.occurredAt / 60_000L) return@mapNotNull null
             val match = candidate(tx, event.channel, wallet, event.merchantRaw, event.occurredAt) ?: return@mapNotNull null
             if (canMove(db, tx)) match else match.copy(confident = false)
         }
@@ -88,8 +94,10 @@ internal object BankWalletMatcher {
         val name = event.merchantRaw.ifBlank { tx.merchantRaw }
         val target = if (event.channel == PayChannel.WECHAT && WeChatCmbMatcher.isCampusSale(name)) null
             else CmbCaptureCoordinator.campusTarget(db, name)
-        if (tx.paymentChannel != WeChatCmbMatcher.CALIBRATED)
+        if (tx.paymentChannel != WeChatCmbMatcher.CALIBRATED &&
+            tx.paymentChannel != AlipayCmbCrossMerger.CALIBRATED) {
             accounts.applyBalanceDelta(tx.accountId, tx.amountCents, event.occurredAt)
+        }
         accounts.applyBalanceDelta(card, -tx.amountCents, event.occurredAt)
         if (target != null) accounts.applyBalanceDelta(target.id, tx.amountCents, event.occurredAt)
         val merchant = if (AlipayCmbCrossMerger.isPlaceholderMerchant(tx.merchantRaw))
@@ -107,12 +115,16 @@ internal object BankWalletMatcher {
                 tx.occurredAt, accountId = card, txType = type)
             dao.updateClassification(tx.id, verdict.categoryId, verdict.tier, verdict.reviewStatus, verdict.isFirstSeen)
         }
+        check(dao.linkPayment(tx.id, channel.name) == 1)
         if (channel == PayChannel.ALIPAY) linkPendingAlipayOrder(db, event.copy(channel = channel), tx.id)
         return channel
     }
 
     /** 确定了一方后，另一钱包的同额消费不能再次领用这张银行回执。 */
     suspend fun bindChannel(db: AppDatabase, tx: TransactionEntity, channel: PayChannel, at: Long) {
+        if (tx.paymentChannel.isBlank() && tx.mergedRolesMask and CaptureRole.BANK_NOTIFY.bit != 0) {
+            check(db.transactionDao().linkPayment(tx.id, channel.name) == 1)
+        }
         val audit = db.rawCaptureEventDao()
         audit.recentNotifications(at - WINDOW, at + WINDOW, tx.amountCents, BankNotificationLedger.DEBIT_EVENT)
             .filter { it.linkedTransactionId == tx.id && "channel=- " in it.rawTextSanitized &&
@@ -129,8 +141,7 @@ internal object BankWalletMatcher {
             }.sortedBy { it.second != null }.toMap()
 
     suspend fun cardIds(db: AppDatabase): Set<Long> = db.accountDao().getAll()
-        .filter { it.type == AccountType.BANK_CARD && BankApp.forName(it.bankName) != null }
-        .mapTo(mutableSetOf()) { it.id }
+        .filter { it.type == AccountType.BANK_CARD }.mapTo(mutableSetOf()) { it.id }
 
     /** 只有同名同额且渠道回执一致的唯一原单可直接关联。钱包来信时连同零钱原单一起消歧。 */
     suspend fun refundOrigin(
@@ -143,7 +154,10 @@ internal object BankWalletMatcher {
                 it.amountCents == cents && it.merchantNormalized == normalized
         } ?: return null
         val account = db.accountDao().findById(original.accountId) ?: return null
-        if (!account.isEnabled || account.type != AccountType.BANK_CARD || BankApp.forName(account.bankName) == null) return null
+        if (!BankCardLookup.isEnabledBankCard(account)) return null
+        if (AlipayOrderMatcher.verifiedOrder(original))
+            return original.takeIf { channel == PayChannel.ALIPAY && AlipayCmbCrossMerger.acceptsAlipay(it) }
+        if (BankApp.forName(account.bankName) == null) return null
         return original.takeIf { bankChannels(db, cents, it.occurredAt)[it.id] == channel }
     }
 
@@ -156,7 +170,7 @@ internal object BankWalletMatcher {
         return db.transactionDao().findByIds(receipts.keys.toList()).mapNotNull { tx ->
             if (tx.accountId !in ids || tx.amountCents != cents || tx.type == TxType.INCOME ||
                 tx.cmbBillKey != null || tx.dedupHash.startsWith("cmbq:") ||
-                (tx.alipayBillKey != null && channel != PayChannel.ALIPAY)) return@mapNotNull null
+                CmbNotificationGuard.otherWallet(tx, channel)) return@mapNotNull null
             candidate(tx, receipts[tx.id], channel, merchant, at)
         }
     }
@@ -164,7 +178,17 @@ internal object BankWalletMatcher {
     // 查询凭证已由账单列表独立核对。实时通知和成功页不带列表序号，只能补同渠道的唯一原单。
     suspend fun liveCandidates(db: AppDatabase, channel: PayChannel, review: SyncReviewEntity): List<Candidate> {
         val notices = bankCandidates(db, channel, review.amountCents, review.occurredAt, review.merchantRaw)
-        if (channel != PayChannel.WECHAT) return notices
+        if (channel == PayChannel.ALIPAY) {
+            // 详情已确认了银行卡，即使银行没有推送，迟到的支付宝通知也不能再从余额扣款。
+            val at = review.occurredAt
+            val cards = db.accountDao().getEnabled().filter(BankCardLookup::isEnabledBankCard).map { it.id }.toSet()
+            val orders = db.transactionDao().findByAmountWithin(review.amountCents,
+                at - TimeWindows.TRANSFER_WINDOW_MS, at + TimeWindows.TRANSFER_WINDOW_MS)
+                .filter { it.accountId in cards && it.type != TxType.INCOME && AlipayOrderMatcher.verifiedOrder(it) &&
+                    AlipayCmbCrossMerger.acceptsAlipay(it) }
+                .mapNotNull { candidate(it, channel, channel, review.merchantRaw, at) }
+            return (orders + notices).distinctBy { it.tx.id }
+        }
         val bank = WeChatCmbMatcher.bankMatches(db, review, forBill = false)
             .filter { it.paymentChannel == channel.name }.map { Candidate(it, true) }
         return (bank + notices).distinctBy { it.tx.id }
@@ -181,6 +205,8 @@ internal object BankWalletMatcher {
         val matches = if (intent.captureSource == intent.channel.notifSource || WeChatOutgoing.isPage(token))
             liveCandidates(db, intent.channel, review)
         else bankCandidates(db, intent.channel, intent.amountCents, intent.capturedAt, intent.merchantRaw)
+            .filter { intent.channel != PayChannel.WECHAT || it.tx.wechatBillKey == null &&
+                it.tx.occurredAt / 60_000L == intent.capturedAt / 60_000L }
         if (matches.isEmpty()) return null
         val tx = matches.singleOrNull()?.takeIf { it.confident }?.tx
         val bit = intent.captureSource.role().bit

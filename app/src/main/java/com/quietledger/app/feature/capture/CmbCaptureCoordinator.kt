@@ -101,7 +101,7 @@ object CmbCaptureCoordinator {
         val merchant = if (wechat) CmbQueryParser.merchant(event.merchantRaw)
             else event.merchantRaw.ifBlank { matched?.hint.orEmpty() }
         val verdict = classify(db, rulesJson, merchant, event, accountId)
-        val campusAccount = if (channel == Channel.WECHAT && WeChatCmbMatcher.isCampusSale(merchant)) null
+        val campusAccount = if (wechat && WeChatCmbMatcher.isCampusSale(merchant)) null
             else campusTarget(db, merchant)
         val txType = if (campusAccount != null) TxType.TRANSFER else TxType.EXPENSE
         val targetAccountId = campusAccount?.id
@@ -190,8 +190,7 @@ object CmbCaptureCoordinator {
     }
 
     internal suspend fun campusTarget(db: AppDatabase, merchant: String) =
-        if (merchant.contains("支付宝充值") || merchant.contains("余额充值") || merchant.contains("零钱充值") ||
-            !CampusTransferRules.isRechargeMerchant(merchant)) null
+        if (!CampusTransferRules.isLegacyTopUp(merchant)) null
         else db.accountDao().findByAccountKey("NEU_CAMPUS")?.takeIf { it.isEnabled }
 
     /** SPEC §4.1 规则 B 第一路：±15s 未消费信号，唯一命中才回填（多候选不猜）。 */

@@ -102,9 +102,20 @@ interface AccountDao {
         AND cmb_bill_key IS NULL AND review_status!='IGNORED' AND balance_applied=1""")
     suspend fun markCalibratedWechatBills(id: Long)
 
+    // 付款方式还没确定的支付宝通知可能先扣了余额。校准后不能在改记银行卡时再加回。
+    @Query("""UPDATE transactions SET payment_channel='ALIPAY_CALIBRATED'
+        WHERE account_id=:id AND type='EXPENSE' AND payment_channel='' AND alipay_bill_key IS NULL
+        AND enrichment_state='RAW' AND (merged_roles_mask & :notificationRole) != 0
+        AND review_status NOT IN ('IGNORED','USER_CONFIRMED') AND balance_applied=1""")
+    suspend fun markCalibratedAlipayNotices(id: Long, notificationRole: Int)
+
     @androidx.room.Transaction
     suspend fun updateBalance(id: Long, balanceCents: Long?, updatedAt: Long) {
-        if (findById(id)?.accountKey == "WECHAT_BALANCE") markCalibratedWechatBills(id)
+        when (findById(id)?.accountKey) {
+            "WECHAT_BALANCE" -> markCalibratedWechatBills(id)
+            "ALIPAY_BALANCE" -> markCalibratedAlipayNotices(id,
+                com.quietledger.app.core.engine.fusion.CaptureRole.PAYMENT_NOTIFY.bit)
+        }
         setBalanceValue(id, balanceCents, updatedAt)
     }
 
@@ -238,6 +249,9 @@ interface TransactionDao {
     @Query("""UPDATE transactions SET alipay_bill_key = :key WHERE id = :id AND
         (alipay_bill_key IS NULL OR alipay_bill_key = :key OR alipay_bill_key LIKE 'ali-notice:%')""")
     suspend fun linkAlipayBill(id: Long, key: String): Int
+
+    @Query("UPDATE transactions SET merged_roles_mask = merged_roles_mask | :role WHERE id = :id")
+    suspend fun addCaptureRole(id: Long, role: Int): Int
 
     @Query("UPDATE transactions SET alipay_bill_key=:orderKey WHERE id=:id AND alipay_bill_key=:listKey")
     suspend fun identifyAlipayOrder(id: Long, listKey: String, orderKey: String): Int

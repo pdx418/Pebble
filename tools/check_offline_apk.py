@@ -24,7 +24,7 @@ def find_aapt2() -> Path:
     raise ValueError("Set ANDROID_HOME or pass --aapt2 with the Android SDK tool path.")
 
 
-def check(apk: Path, aapt2: Path) -> list[str]:
+def check(apk: Path, aapt2: Path, *, wallet_only: bool = False) -> list[str]:
     def dump(*args: str) -> str:
         output = subprocess.check_output([str(aapt2), "dump", *args], stderr=subprocess.PIPE)
         return output.decode("utf-8")
@@ -53,6 +53,28 @@ def check(apk: Path, aapt2: Path) -> list[str]:
         if sum("android.permission." + binding in line for line in manifest.splitlines()) != 1:
             problems.append("expected exactly one " + binding)
 
+    if wallet_only:
+        if '"cmb.pb"' in manifest:
+            problems.append("bank application in manifest queries")
+        # Resource file paths can be shortened in release APKs. Follow the metadata ID
+        # into the compiled resource table, then check every configuration of that XML.
+        metadata = re.findall(r':name\([^)]*\)="android\.accessibilityservice"[^\n]*\n'
+                              r'\s*A: [^\n]*:resource\([^)]*\)=@(0x[0-9a-fA-F]+)', manifest)
+        resources = dump("resources", str(apk)).splitlines()
+        paths: set[str] = set()
+        active = False
+        for line in resources:
+            if line.lstrip().startswith("resource "):
+                active = len(metadata) == 1 and line.lstrip().startswith(f"resource {metadata[0]} xml/")
+            elif active and (file := re.search(r"\(file\) (res/\S+\.xml)\b", line)):
+                paths.add(file[1])
+        if not paths:
+            problems.append("cannot verify compiled accessibility configuration")
+        for path in sorted(paths):
+            service = dump("xmltree", str(apk), "--file", path)
+            targets = re.findall(r':packageNames\([^)]*\)="([^"]+)"', service)
+            if len(targets) != 1 or sorted(targets[0].split(",")) != ["com.eg.android.AlipayGphone", "com.tencent.mm"]:
+                problems.append("accessibility targets must be WeChat and Alipay only")
     with zipfile.ZipFile(apk) as archive:
         entries = archive.namelist()
         if any(re.search(r"(?i)^assets/ocr/|\.onnx$|onnx[-_]?runtime", name) for name in entries):
@@ -68,6 +90,11 @@ def check(apk: Path, aapt2: Path) -> list[str]:
             b"/CampusEcardCaptchaOcr", b"/CampusAccessibilityService", b"/CampusEcardSyncWorker",
             b"/CampusEcardApiClient", b"/CampusRpaCoordinator", b"webvpn.neu.edu.cn", b"pass.neu.edu.cn",
         )
+        if wallet_only:
+            retired += (
+                b"/CmbAccessibilityPatrol", b"/CmbAccessibilityHandler", b"/CmbNodeDriver",
+                b"/CmbQueryCache", b"/WeChatDetailReader", b"/WeChatPaymentDetail",
+            )
         for name in entries:
             if re.fullmatch(r"classes\d*\.dex", name):
                 code = archive.read(name)
@@ -81,12 +108,14 @@ def check(apk: Path, aapt2: Path) -> list[str]:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--aapt2", type=Path, help="Android SDK build-tools aapt2 binary")
+    parser.add_argument("--wallet-only", action="store_true",
+                        help="Also verify that the current build only targets WeChat and Alipay for accessibility.")
     parser.add_argument("apk", type=Path, nargs="+")
     args = parser.parse_args()
     tool = args.aapt2 or find_aapt2()
     failed = False
     for apk in args.apk:
-        for issue in check(apk, tool):
+        for issue in check(apk, tool, wallet_only=args.wallet_only):
             failed = True
             print("BLOCK " + issue)
     return int(failed)

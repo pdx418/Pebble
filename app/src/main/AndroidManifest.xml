@@ -16,7 +16,6 @@
     <queries>
         <package android:name="com.tencent.mm" />
         <package android:name="com.eg.android.AlipayGphone" />
-        <package android:name="cmb.pb" />
         <intent>
             <action android:name="android.intent.action.VIEW" />
             <data android:scheme="alipays" />
@@ -65,10 +64,7 @@
              WorkManager 2.9.1 由 androidx.startup 的 InitializationProvider 自动初始化（manifest 合并注入），
              此处刻意不手写 <provider>，避免与其重复初始化；调度入口为 CleanupWorker.schedule(context)。 -->
 
-        <!-- 服务 A（微信 / 支付宝 / 招行采集，沿用屏幕朗读命名空间 `SelectToSpeakService`）：
-             负责微信平时交易旁听及主动同步时的微信/支付宝/招行采集；包名收窄到
-             `com.tencent.mm,com.eg.android.AlipayGphone,cmb.pb`。
-             手势用于用户发起的同步流程，支付宝读取列表及交易详情。 -->
+        <!-- 微信同步读取列表，支付宝同步可核对账单详情。银行只通过通知接收动账消息。 -->
         <service
             android:name="com.google.android.accessibility.selecttospeak.SelectToSpeakService"
             android:exported="false"

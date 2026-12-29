@@ -457,9 +457,10 @@ class HomeSpecTest {
         val buttons = nodes.filter {
             "同步" in it.config.getOrNull(SemanticsProperties.ContentDescription).orEmpty()
         }
-        assertEquals(3, buttons.size)
+        assertEquals(null, state.wallets.single { it.accountId == bank.id }.syncTarget)
+        assertEquals(2, buttons.size)
         buttons.forEach { it.config[SemanticsActions.OnClick].action!!.invoke() }
-        assertEquals(listOf(1L, 2L, 3L), clicks.sorted())
+        assertEquals(listOf(2L, 3L), clicks.sorted())
     }
 
     @Test

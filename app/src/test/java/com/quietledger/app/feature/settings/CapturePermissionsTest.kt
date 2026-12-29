@@ -172,6 +172,23 @@ class CapturePermissionsTest {
         Settings.Secure.putInt(appContext.contentResolver, Settings.Secure.ACCESSIBILITY_ENABLED, 0)
         assertEquals(CapturePermissions.State.ENABLED,
             CapturePermissions.stateOf(appContext, CapturePermissions.Item.NOTIFICATION))
+        val snapshot = CapturePermissions.snapshot(appContext)
+        assertEquals(null, CapturePermissions.warningText(appContext, withinGrace = false, snap = snapshot))
+        val labels = snapshot.entries.associate { it.item to it.subtitle }
+        assertTrue("银行" in labels.getValue(CapturePermissions.Item.NOTIFICATION))
+        assertEquals("微信 / 支付宝", labels[CapturePermissions.Item.PAYMENT])
+    }
+
+    @Test
+    fun notificationOnlyDoesNotAskForAccessibilityButAnInterruptedSyncServiceStillWarns() {
+        Settings.Secure.putString(appContext.contentResolver, "enabled_notification_listeners", listenerComponent())
+        Settings.Secure.putInt(appContext.contentResolver, Settings.Secure.ACCESSIBILITY_ENABLED, 1)
+        assertEquals(null, CapturePermissions.warningText(appContext, withinGrace = false))
+        enableA11y(paymentComponent())
+        Settings.Secure.putInt(appContext.contentResolver, Settings.Secure.ACCESSIBILITY_ENABLED, 0)
+        val blocked = CapturePermissions.snapshot(appContext)
+        assertTrue(CapturePermissions.warningText(appContext, withinGrace = false, snap = blocked)!!.contains("账单读取"))
+        assertTrue(blocked.entries.single { it.item == CapturePermissions.Item.NOTIFICATION }.isEffective)
     }
 
     /** 相似包名不能被当成已启用——`contains` 就会在这里出错。 */

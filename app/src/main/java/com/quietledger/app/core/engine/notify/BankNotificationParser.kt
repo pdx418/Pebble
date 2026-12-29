@@ -31,7 +31,7 @@ internal object BankNotificationParser {
         """(?:交易商户|商户(?:名称|名)?|商家|收款方|收款人|付款方|付款人|交易对方|对方户名|交易摘要|交易备注|摘要|附言)\s*[:：为]\s*([^，,。；;\n|]+)""")
     private val atStore = Regex("""(?:在|向|于(?!\d))([^,，。:：；;\n]{2,42}?)(?:完成|发生|进行|消费|支付|付款|扣款|转出|转入|退款|刷卡)""")
     private val byChannel = Regex("""(?:财付通|財付通|微信支付|微信|支付宝|支付寶)(?:快捷支付|支付)?\s*[-－—:：·]\s*([^,，。；;\n|]+)""")
-    private val channelPrefix = Regex("""^(?:财付通|財付通|微信支付|微信|支付宝|支付寶)(?:快捷支付|支付)?\s*[-－—:：·]\s*""")
+    private val channelPrefix = Regex("""^(?:(?:财付通|財付通|微信支付|微信|支付宝|支付寶)(?:快捷支付|支付)?\s*(?:[-－—:：·]\s*|$))+""")
     private val endSeller = Regex("""(?:完成)?(?:消费|支付|付款|扣款|转出|转入|退款|入账)?\s*(?:人民币|[￥¥]|\d+[.]\d+元|\d+元)|(?:交易)?时间[:：]|尾号""")
 
     fun parse(payload: NotificationPayload, bank: BankApp): List<BankMovement> {
@@ -90,6 +90,10 @@ internal object BankNotificationParser {
             .trim(' ', '【', '】', '[', ']', '(', ')', '（', '）', '-', '。')
             .takeUnless { sensitive.containsMatchIn(it) || it.any { c -> c == '*' || c == '＊' } ||
                 it.length !in 2..48 || it.none(Char::isLetter) }.orEmpty()
-        return BankMovement(bank, tails.singleOrNull(), kind, cents, merchant, channel, at)
+        // 只有“财付通”且没有商户时无法区分具体钱包，仍保留银行卡动账。
+        val confirmedChannel = channel.takeUnless {
+            it == PayChannel.WECHAT && merchant.isEmpty() && "微信" !in channelText && "WX支付" !in channelText
+        }
+        return BankMovement(bank, tails.singleOrNull(), kind, cents, merchant, confirmedChannel, at)
     }
 }

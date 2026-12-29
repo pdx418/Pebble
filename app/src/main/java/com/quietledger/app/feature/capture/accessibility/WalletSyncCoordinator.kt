@@ -6,7 +6,6 @@ import androidx.core.net.toUri
 import com.google.android.accessibility.selecttospeak.SelectToSpeakService
 import com.quietledger.app.core.database.AppDatabase
 import com.quietledger.app.core.engine.notify.PackageWhitelist
-import com.quietledger.app.core.database.BankCardLookup
 import com.quietledger.app.core.database.entity.AccountEntity
 import com.quietledger.app.core.model.AccountType
 import kotlinx.coroutines.CancellationException
@@ -17,41 +16,37 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.coroutines.resume
 
-/** 主动同步只运行已启用的微信、支付宝与招行。 */
+/** 只对已启用的微信和支付宝发起页面同步，银行卡单独接收通知。 */
 enum class WalletSyncTarget(val label: String) {
-    BANK_CARD("招商银行"),
     WECHAT("微信"),
     ALIPAY("支付宝"),
 }
 
-/** 需要手动验证的招行放在最后。 */
 object WalletSyncCoordinator {
 
     const val SINGLE_STEP_TIMEOUT_MS = 22_000L
     const val ONE_TAP_STEP_TIMEOUT_MS = 32_000L
-    const val CMB_QUERY_TIMEOUT_MS = 120_000L
-    private const val CMB_DEEP_TIMEOUT_MS = 240_000L
     private const val BETWEEN_STEPS_MS = 600L
     private const val ALIPAY_BILL_URI = "alipays://platformapi/startapp?appId=20000003"
 
     const val NO_TARGETS = "当前没有开启可同步的钱包"
     val ONE_TAP_TARGETS = listOf(
-        WalletSyncTarget.WECHAT, WalletSyncTarget.ALIPAY, WalletSyncTarget.BANK_CARD,
+        WalletSyncTarget.WECHAT, WalletSyncTarget.ALIPAY,
     )
 
     fun enabledTargets(accounts: List<AccountEntity>): List<WalletSyncTarget> =
         ONE_TAP_TARGETS.filter { target ->
             accounts.any { account ->
                 account.isEnabled && when (target) {
-                    WalletSyncTarget.BANK_CARD -> BankCardLookup.isCmbBankCard(account)
                     WalletSyncTarget.WECHAT -> account.type == AccountType.WECHAT_BALANCE
                     WalletSyncTarget.ALIPAY -> account.type == AccountType.ALIPAY_BALANCE
                 }
             }
         }
 
-    fun batchTimeout(target: WalletSyncTarget): Long =
-        if (target == WalletSyncTarget.BANK_CARD) CMB_QUERY_TIMEOUT_MS else ONE_TAP_STEP_TIMEOUT_MS
+    fun batchTimeout(target: WalletSyncTarget): Long = when (target) {
+        WalletSyncTarget.WECHAT, WalletSyncTarget.ALIPAY -> ONE_TAP_STEP_TIMEOUT_MS
+    }
 
     @Volatile
     var isBatchSyncing: Boolean = false
@@ -112,9 +107,6 @@ object WalletSyncCoordinator {
                 WalletSyncTarget.ALIPAY -> if (db.accountDao().getEnabled().any { it.type == AccountType.ALIPAY_BALANCE }) {
                     runAlipay(context, timeoutMs, deepSync)
                 } else StepResult(target, false, summary = "未开启支付宝余额")
-                WalletSyncTarget.BANK_CARD -> if (db.accountDao().getEnabled().any(BankCardLookup::isCmbBankCard)) {
-                    runCmb(context, db, timeoutMs, deepSync)
-                } else StepResult(target, false, summary = "未开启招商银行卡")
             }
             trace.event("end", "started" to result.started, "inserted" to result.inserted,
                 "userLeft" to result.abortedByUserLeave)
@@ -215,31 +207,6 @@ object WalletSyncCoordinator {
         } else StepResult(target, true, report.inserted, summary = report.summary())
     }
 
-    private suspend fun runCmb(
-        context: Context, db: AppDatabase, timeoutMs: Long, deepSync: Boolean,
-    ): StepResult {
-        val target = WalletSyncTarget.BANK_CARD
-        val service = SelectToSpeakService.billCurrent
-            ?: return StepResult(target, false, summary = "招商银行：未开只读采集无障碍")
-        val cards = db.accountDao().getEnabled().filter(BankCardLookup::isCmbBankCard)
-        val tails = cards.map { it.cardLast4.orEmpty() }
-        if (tails.isEmpty() || tails.distinct().size != tails.size || tails.any { !it.matches(Regex("""\d{4}""")) })
-            return StepResult(target, false, summary = "招商银行：请检查已启用的卡尾号是否完整且唯一")
-        val now = System.currentTimeMillis()
-        val driver = CmbNodeDriver(service)
-        if (!service.beginCmbQuery(driver)) return StepResult(target, false, summary = "招商银行：已有同步正在进行")
-        try {
-            if (!launchPackage(context, PackageWhitelist.CMB)) return StepResult(target, false, summary = "招商银行：未安装")
-            val cache = CmbQueryCache(context.cacheDir, cards.associate { it.cardLast4.orEmpty() to it.id })
-            val patrol = CmbAccessibilityPatrol(driver, tails, deepSync, now, cache = cache)
-            val timeout = maxOf(timeoutMs, if (deepSync) CMB_DEEP_TIMEOUT_MS else CMB_QUERY_TIMEOUT_MS)
-            val result = patrol.run(timeout) { CmbBillWriter.writeBankRows(db, it) }
-            return StepResult(target, true, result.inserted, result.message, abortedByUserLeave = result.stayOnScreen)
-        } finally {
-            service.endCmbQuery(driver)
-        }
-    }
-
     fun bringAppToForeground(context: Context): Boolean {
         val intent = context.packageManager.getLaunchIntentForPackage(context.packageName) ?: return false
         intent.addFlags(
@@ -275,4 +242,18 @@ object WalletSyncCoordinator {
             true
         }.getOrDefault(false)
     }
+}
+
+/** 系统指纹窗口短暂出现不表示用户切走。其他应用（包括桌面）不继续操作。 */
+internal object PatrolForeground {
+    private val systemOverlays = listOf(
+        "com.android.systemui", "com.miui.securitycenter", "com.android.permissioncontroller",
+        "com.google.android.permissioncontroller", "com.oplus.securitypermission", "com.coloros.safecenter",
+        "com.vivo.permissionmanager", "com.android.biometrics", "com.miui.biometrics",
+    )
+    fun isSystemOverlay(pkg: String?): Boolean =
+        pkg != null && systemOverlays.any { pkg == it || pkg.startsWith("$it/") }
+
+    fun hasLeftTargetPackage(currentPkg: String?, targetPkg: String): Boolean =
+        currentPkg != null && currentPkg != targetPkg && !isSystemOverlay(currentPkg)
 }

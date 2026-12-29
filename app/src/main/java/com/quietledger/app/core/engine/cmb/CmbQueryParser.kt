@@ -36,7 +36,7 @@ object CmbQueryParser {
     private val subTimes = setOf("授权时间", "原交易时间", "交易时间", "扣款时间")
     private val positive = setOf("入账金额", "退款金额", "转入金额", "收款金额")
     private val negative = setOf("扣款金额", "支付金额", "转出金额", "消费金额")
-    private val channel = Regex("""^(?:(?:支付宝|京东支付|京东商城|财付通|微信支付|银联在线支付|网银在线|消费)[\-－—:：\s]+)+""")
+    private val channel = Regex("""^(?:(?:支付宝|京东支付|京东商城|财付通|微信支付|银联在线支付|网银在线|消费)(?:[\-－—:：\s]+|$))+""")
     private val detailFields = setOf("交易卡号", "交易时间", "交易币种", "银行交易类型", "备注", "交易渠道",
         "交易详情", "交易备注", "返回，按钮", "交易账户", "交易对方", "对方户名", "商品信息", "授权时间")
 

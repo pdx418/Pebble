@@ -158,7 +158,9 @@ fun InboxContent(
                     }
                     if (dateOnly) QuietLedgerText("未找到匹配账单，请核对日期。日期有误可忽略这条识别。",
                         token = InboxSpec.META, color = colors.labelSecondary)
-                    if (review.refund) QuietLedgerText("已入账请忽略。找不到原单可先记到账，以后在详情里关联。",
+                    if (review.refund) QuietLedgerText(
+                        if (review.refundRequiresOrigin) "请核对原消费和扣款账户，确认后退款将记回该账户。已入账请忽略。"
+                        else "已入账请忽略。找不到原单可先记到账，以后在详情里关联。",
                         token = InboxSpec.META, color = colors.labelSecondary, maxLines = 3)
                     if (review.accountReview) {
                         var choosing by remember(review.hash) { mutableStateOf(false) }
@@ -176,7 +178,7 @@ fun InboxContent(
                                 }, Modifier.fillMaxWidth())
                             }
                         }
-                    } else InboxActionButton(InboxAction(when {
+                    } else if (!review.refundRequiresOrigin) InboxActionButton(InboxAction(when {
                         review.refund -> "仅记到账，不计净收入"
                         review.wechatFunding && !review.bankQuery -> "另一笔 · 记到微信零钱"
                         review.wechatFunding -> "另一笔 · 记到招行卡"

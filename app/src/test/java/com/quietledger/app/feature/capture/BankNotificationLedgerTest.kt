@@ -437,11 +437,13 @@ class BankNotificationLedgerTest {
         assertTrue(dao.reviews().isEmpty())
     }
 
-    private fun aliRow(method: String = "中国工商银行储蓄卡（1234）"): AlipayBillPageParser.Row {
+    private fun aliRow(
+        method: String = "中国工商银行储蓄卡（1234）", number: Int = 1, seconds: Long = 12,
+    ): AlipayBillPageParser.Row {
         val row = AlipayBillPageParser.parse(
             listOf("2026年12月", "青竹书店，-12.00元，购物，，12-27 11:10"), at + 3600_000L, zone,
         ).rows.single()
-        val payment = AlipayPayment.parse(row, at + 12_000L, "-12.00", method, "1".repeat(28),
+        val payment = AlipayPayment.parse(row, at + seconds * 1000, "-12.00", method, number.toString().padStart(28, '0'),
             "青竹书店", row.merchantRaw, success = true, refunded = false)
         assertNotNull(payment)
         return row.copy(payment = payment)
@@ -449,12 +451,20 @@ class BankNotificationLedgerTest {
 
     @Test fun alipayVerifiedBillBeforeBankResolvesOnlyMatchingAccount() = runBlocking {
         val row = aliRow()
-        assertEquals(1, AlipayBillWriter.write(db, listOf(row), LedgerCaptureBridge.rulesJson).held)
-        assertEquals(0, dao.count())
+        assertEquals(1, AlipayBillWriter.write(db, listOf(row), LedgerCaptureBridge.rulesJson).inserted)
+        assertEquals(1, dao.count())
+        val original = dao.findByAlipayBill(row.billKey)!!
+        assertEquals(bank, original.accountId)
+        assertEquals(at + 12_000L, original.occurredAt)
+        assertEquals(8800L, balance(bank))
+        assertEquals(10000L, balance(wallet(PayChannel.ALIPAY)))
+        assertTrue(dao.reviews().isEmpty())
         val ccb = card("建设银行")
-        post(issuer = BankApp.CCB, time = at + 12_000L)
-        assertEquals(1, dao.reviews().size)
-        post(time = at + 13_000L)
+        assertEquals(Outcome.INSERTED, post(issuer = BankApp.CCB, time = at + 12_000L).single())
+        assertTrue(dao.reviews().isEmpty())
+        assertEquals(Outcome.MERGED, post(time = at + 13_000L).single())
+        assertEquals(Outcome.REPLAY, post(time = at + 13_000L, inbox = BankNotificationCapture()).single())
+        assertEquals(original.id, dao.findByAlipayBill(row.billKey)!!.id)
         assertTrue(dao.reviews().isEmpty())
         assertEquals(bank, dao.findByAlipayBill(row.billKey)!!.accountId)
         assertEquals(2, dao.count())
@@ -468,12 +478,149 @@ class BankNotificationLedgerTest {
         post("尾号1234通过支付宝快捷支付12.00元", time = at + 13000L)
         repeat(2) { AlipayBillWriter.write(db, listOf(row), LedgerCaptureBridge.rulesJson) }
         assertEquals(bank, dao.findByAlipayBill(row.billKey)!!.accountId)
+        assertEquals("青竹书店", dao.findByAlipayBill(row.billKey)!!.merchantRaw)
         assertEquals(1, dao.count())
         assertEquals(8800L, balance(bank))
         assertEquals(10000L, balance(wallet(PayChannel.ALIPAY)))
         assertTrue(dao.reviews().isEmpty())
     }
 
+    private suspend fun writeBills(vararg rows: AlipayBillPageParser.Row) =
+        AlipayBillWriter.write(db, rows.toList(), LedgerCaptureBridge.rulesJson)
+
+    @Test fun verifiedOrderForEverySupportedIssuerAndCustomCardUsesItsOwnBalance() = runBlocking {
+        BankApp.entries.forEachIndexed { index, issuer ->
+            val id = if (issuer == BankApp.ICBC) bank else card(issuer.label)
+            val row = aliRow(issuer.label + "储蓄卡尾号1234", index + 1)
+            assertEquals(issuer.label, 1, writeBills(row).inserted)
+            assertEquals(id, dao.findByAlipayBill(row.billKey)!!.accountId)
+            assertEquals(Outcome.MERGED, post(issuer = issuer, time = at + 23_000L).single())
+            assertEquals(8800L, balance(id))
+        }
+        val custom = card("松林银行", "5678")
+        val order = aliRow("松林银行借记卡(5678)", 101)
+        assertEquals(1, writeBills(order).inserted)
+        assertEquals(custom, dao.findByAlipayBill(order.billKey)!!.accountId)
+        assertEquals(8800L, balance(custom))
+        assertEquals(10000L, balance(wallet(PayChannel.ALIPAY)))
+        assertTrue(dao.reviews().isEmpty())
+        assertEquals(BankApp.entries.size + 1, dao.count())
+    }
+
+    @Test fun unknownCardDisabledCardAmbiguousAliasAndMixedPaymentStayInInbox() = runBlocking {
+        val disabled = card("建设银行", enabled = false)
+        val alias = card("工行")
+        val methods = listOf("中国工商银行(1234)", "建设银行(1234)", "交通银行(1234)", "储蓄卡(1234)",
+            "中国工商银行储蓄卡", "中国工商银行(4321)", "组合支付 余额+建设银行(1234)")
+        val orders = methods.mapIndexed { i, method -> aliRow(method, i + 1) }
+        repeat(2) { assertEquals(methods.size, writeBills(*orders.toTypedArray()).held) }
+        assertEquals(methods.size, dao.reviews().size)
+        assertEquals(0, dao.count())
+        for (id in listOf(bank, disabled, alias, wallet(PayChannel.ALIPAY))) assertEquals(10000L, balance(id))
+        accounts.setEnabled(alias, false)
+        assertEquals(1, writeBills(orders.first()).inserted)
+        assertEquals(8800L, balance(bank))
+        assertEquals(methods.size - 1, dao.reviews().size)
+    }
+
+    @Test fun separateBankOrdersInOneMinuteSurviveReplayAndAmbiguousLateNotice() = runBlocking {
+        val one = aliRow(number = 1)
+        val two = aliRow(number = 2, seconds = 33L)
+        assertEquals(2, writeBills(one, two, one).inserted)
+        assertEquals(0, writeBills(two, one).inserted)
+        assertEquals(Outcome.HELD, post(time = at + 25_000L).single())
+        assertEquals(2, dao.count())
+        assertEquals(1, dao.reviews().size)
+        assertEquals(7600L, balance(bank))
+        assertEquals(10000L, balance(wallet(PayChannel.ALIPAY)))
+    }
+
+    @Test fun competingVerifiedOrdersNeverStealTheSameBankNotification() = runBlocking {
+        post(time = at + 11_000L)
+        val one = aliRow(number = 1)
+        val two = aliRow(number = 2, seconds = 13L)
+        assertEquals(2, writeBills(one, two).held)
+        assertEquals(2, writeBills(two, one).held)
+        assertEquals(1, dao.count())
+        assertEquals(2, dao.reviews().size)
+        assertEquals(null, rows().single().alipayBillKey)
+        assertEquals(8800L, balance(bank))
+    }
+
+    @Test fun provisionalWalletDebitMovesToCardExactlyOncePreservingTransactionId() = runBlocking {
+        pay(PayChannel.ALIPAY, at + 10_000L)
+        val id = rows().single().id
+        assertEquals(8800L, balance(wallet(PayChannel.ALIPAY)))
+        val row = aliRow()
+        assertEquals(1, writeBills(row).linked)
+        assertEquals(0, writeBills(row).inserted)
+        assertEquals(Outcome.MERGED, post(time = at + 17_000L).single())
+        val tx = rows().single()
+        assertEquals(id, tx.id)
+        assertEquals(row.billKey, tx.alipayBillKey)
+        assertEquals(bank, tx.accountId)
+        assertEquals(8800L, balance(bank))
+        assertEquals(10000L, balance(wallet(PayChannel.ALIPAY)))
+        assertTrue(dao.reviews().isEmpty())
+    }
+
+    @Test fun calibratedAlipayIsNotCreditedAgainWhenDetailsOrNotificationRevealTheCard() = runBlocking {
+        val wallet = wallet(PayChannel.ALIPAY)
+        val first = pay(PayChannel.ALIPAY, at + 9000L)
+        accounts.updateBalance(wallet, 7777L, at + 10_000L)
+        assertEquals(1, writeBills(aliRow()).linked)
+        assertEquals(bank, dao.findById(first)!!.accountId)
+        assertEquals(7777L, balance(wallet))
+        assertEquals(8800L, balance(bank))
+        val second = pay(PayChannel.ALIPAY, at + 300_000L)
+        assertEquals(6577L, balance(wallet))
+        accounts.updateBalance(wallet, 7350L, at + 310_000L)
+        assertEquals(Outcome.MERGED, post("尾号1234消费12元，商户：支付宝-青竹书店", time = at + 320_000L).single())
+        assertEquals(bank, dao.findById(second)!!.accountId)
+        assertEquals(7350L, balance(wallet))
+        assertEquals(7600L, balance(bank))
+        assertEquals(2, dao.count())
+        assertTrue(dao.reviews().isEmpty())
+    }
+
+    @Test fun simultaneousOrderAndBankNoticeAreAtomic() = runBlocking {
+        val row = aliRow()
+        val bill = async(Dispatchers.IO) { writeBills(row) }
+        val notice = async(Dispatchers.IO) { post(time = at + 13_000L) }
+        bill.await()
+        notice.await()
+        assertEquals(row.billKey, rows().single().alipayBillKey)
+        assertTrue(dao.reviews().isEmpty())
+        assertEquals(8800L, balance(bank))
+        assertEquals(10000L, balance(wallet(PayChannel.ALIPAY)))
+    }
+    @Test fun verifiedCardOrderWithoutBankNoticeCanReceiveItsAlipayRefund() = runBlocking {
+        val row = aliRow()
+        writeBills(row)
+        val original = dao.findByAlipayBill(row.billKey)!!
+        val intent = PaymentIntent(PayChannel.ALIPAY, PaymentKind.REFUND, 1200L, "青竹书店",
+            capturedAt = at + 120_000L, packageName = PackageWhitelist.ALIPAY)
+        repeat(2) { LedgerCaptureBridge.persistPaymentInto(db, intent, "refund-bill") }
+        assertEquals(2, dao.count())
+        assertEquals(bank, dao.findRefundsOf(original.id).single().accountId)
+        assertEquals(10000L, balance(bank))
+        assertEquals(10000L, balance(wallet(PayChannel.ALIPAY)))
+        assertTrue(dao.reviews().isEmpty())
+        post("尾号1234退款12元，商户：支付宝-青竹书店", "bank-refund", at + 123_000L)
+        assertEquals(2, dao.count())
+        assertEquals(10000L, balance(bank))
+    }
+
+    @Test fun alipayReceiptDoesNotMoveManuallyConfirmedWalletDebit() = runBlocking {
+        pay(PayChannel.ALIPAY, at + 9000L)
+        val before = rows().single()
+        dao.updateClassification(before.id, before.categoryId, before.classifyTier, ReviewStatus.USER_CONFIRMED, false)
+        val edited = dao.findById(before.id)
+        assertEquals(1, writeBills(aliRow()).held)
+        assertEquals(edited, rows().single())
+        assertEquals(8800L, balance(wallet(PayChannel.ALIPAY)))
+        assertEquals(10000L, balance(bank))
+    }
     @Test fun wechatAndAliExplicitBankMethodNeverChargeWallet() {
         for (pkg in listOf(PackageWhitelist.WECHAT, PackageWhitelist.ALIPAY)) {
             for (method in listOf("工商银行(1234)", "农业银行借记卡", "中国银行储蓄卡", "中国銀行(1234)")) {
@@ -481,5 +628,111 @@ class BankNotificationLedgerTest {
                 assertTrue(method, PaymentRouter.routeAll(payload).isEmpty())
             }
         }
+    }
+
+    private suspend fun wxBill(row: WeChatBillRow) =
+        WeChatAccessibilityCoordinator.handleBillRows(db, listOf(row), at + 600_000L)
+
+    @Test fun genericBankBeforeWechatSavesBillKeyAndCannotBeClaimedTwice() = runBlocking {
+        val notice = "尾号1234消费12元，交易备注：财付通-微信支付-青竹书店"
+        post(notice, time = at + 34_000L)
+        val row = WeChatBillRow("青竹书店", PaymentKind.PAYMENT, 1200L, at)
+        val next = row.copy(dedupHash = row.dedupHash + "#2")
+        repeat(2) { wxBill(row) }
+        val paid = dao.findByWechatBill(row.dedupHash)!!
+        assertEquals(bank, paid.accountId)
+        assertEquals("青竹书店", paid.merchantRaw)
+        assertEquals("WECHAT", paid.paymentChannel)
+        repeat(2) { wxBill(next); wxBill(row) }
+        assertEquals(2, dao.count())
+        assertEquals(wallet(PayChannel.WECHAT), dao.findByWechatBill(next.dedupHash)!!.accountId)
+        assertEquals(8800L, balance(bank))
+        assertEquals(8800L, balance(wallet(PayChannel.WECHAT)))
+        assertTrue(dao.reviews().isEmpty())
+    }
+
+    @Test fun genericBankAfterWechatKeepsKeyAndRefundOnOriginalCard() = runBlocking {
+        val row = WeChatBillRow("青竹书店", PaymentKind.PAYMENT, 1200L, at)
+        wxBill(row)
+        val paid = dao.findByWechatBill(row.dedupHash)!!
+        val notice = "尾号1234通过微信支付快捷支付12元"
+        assertEquals(Outcome.MERGED, post(notice, time = at + 52_000L).single())
+        repeat(2) { wxBill(row) }
+        assertEquals(paid.id, rows().single().id)
+        assertEquals(bank, rows().single().accountId)
+        assertEquals(8800L, balance(bank))
+        assertEquals(10000L, balance(wallet(PayChannel.WECHAT)))
+        val refund = WeChatBillRow("青竹书店", PaymentKind.REFUND, 1200L, at + 180_000L)
+        repeat(2) { wxBill(refund) }
+        assertEquals(bank, dao.findRefundsOf(paid.id).single().accountId)
+        assertEquals(10000L, balance(bank))
+        assertEquals(10000L, balance(wallet(PayChannel.WECHAT)))
+        assertTrue(dao.reviews().isEmpty())
+    }
+
+    @Test fun separateMinutesAndDifferentChannelsCannotTakeOneAnotherOrders() = runBlocking {
+        val ali = aliRow()
+        writeBills(ali)
+        val notice = "尾号1234消费12元，商户：微信支付-青竹书店"
+        assertEquals(Outcome.INSERTED, post(notice, time = at + 13_000L).single())
+        val nextMinute = WeChatBillRow("青竹书店", PaymentKind.PAYMENT, 1200L, at + 60_000L)
+        repeat(2) { wxBill(nextMinute) }
+        assertEquals(3, dao.count())
+        assertEquals(wallet(PayChannel.WECHAT), dao.findByWechatBill(nextMinute.dedupHash)!!.accountId)
+        assertEquals(7600L, balance(bank))
+        assertEquals(8800L, balance(wallet(PayChannel.WECHAT)))
+        assertEquals(10000L, balance(wallet(PayChannel.ALIPAY)))
+    }
+
+    @Test fun twoCardsWithMatchingWechatReceiptsCannotSilentlyClaimOneWechatBill() = runBlocking {
+        val other = card("建设银行")
+        val body = "尾号1234消费12元，商户：微信支付-青竹书店"
+        post(body, time = at + 24_000L)
+        post(body, time = at + 41_000L, issuer = BankApp.CCB)
+        val row = WeChatBillRow("青竹书店", PaymentKind.PAYMENT, 1200L, at)
+        repeat(2) { wxBill(row) }
+        assertEquals(2, dao.count())
+        assertEquals(null, dao.findByWechatBill(row.dedupHash))
+        val review = dao.reviews().single()
+        assertEquals(2, WalletNotificationGuard.matches(db, review).size)
+        val id = rows().single { it.accountId == other }.id
+        assertTrue(WalletNotificationGuard.resolve(db, review.dedupHash, id))
+        wxBill(row)
+        assertEquals(id, dao.findByWechatBill(row.dedupHash)!!.id)
+        assertEquals(8800L, balance(other))
+        assertEquals(8800L, balance(bank))
+        assertEquals(10000L, balance(wallet(PayChannel.WECHAT)))
+        val refund = WeChatBillRow("青竹书店", PaymentKind.REFUND, 1200L, at + 180_000L)
+        wxBill(refund)
+        // 退款没有原单号，两张卡的同名同额交易依然需要核对，不能猜一张卡加钱。
+        assertEquals(1, dao.reviews().size)
+        assertEquals(2, dao.count())
+        assertEquals(8800L, balance(other))
+        assertEquals(8800L, balance(bank))
+        assertEquals(10000L, balance(wallet(PayChannel.WECHAT)))
+        val pending = dao.reviews().single()
+        assertTrue(AccountRefundLedger.requiresRefundOrigin(pending))
+        assertFalse(AccountRefundLedger.resolveReview(db, pending.dedupHash, null))
+        val options = AccountRefundLedger.reviewOptions(db, pending)
+        assertEquals(2, options.size)
+        val selected = options.single { it.originId == id }
+        assertTrue(selected.merchant.contains("建设银行"))
+        assertTrue(AccountRefundLedger.resolveReview(db, pending.dedupHash, id, selected))
+        wxBill(refund)
+        assertEquals(other, dao.findRefundsOf(id).single().accountId)
+        assertEquals(10000L, balance(other))
+        assertEquals(8800L, balance(bank))
+        assertEquals(10000L, balance(wallet(PayChannel.WECHAT)))
+        assertTrue(dao.reviews().isEmpty())
+    }
+
+    @Test fun genericBankOnlyTenpayWithoutShopNeverGuessesWeChatPayment() = runBlocking {
+        post("尾号1234通过财付通扣款12元", time = at + 45_000L)
+        val row = WeChatBillRow("青竹书店", PaymentKind.PAYMENT, 1200L, at)
+        repeat(2) { wxBill(row) }
+        assertEquals(1, dao.count())
+        assertEquals(1, dao.reviews().size)
+        assertEquals(8800L, balance(bank))
+        assertEquals(10000L, balance(wallet(PayChannel.WECHAT)))
     }
 }

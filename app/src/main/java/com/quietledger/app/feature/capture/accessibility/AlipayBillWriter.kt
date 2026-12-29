@@ -89,6 +89,8 @@ object AlipayBillWriter {
             }
 
             val remaining = rows.groupingBy { it.billKey.substringBefore('#') }.eachCount().toMutableMap()
+            val cardOrders = rows.filter { it.payment != null && it.funding.kind == Kind.BANK }
+                .distinctBy { it.billKey }.groupBy { it.amountCents }
             for (listed in rows) {
                 val row = listed.payment?.let { listed.copy(occurredAt = it.paidAt) } ?: listed
                 val base = row.billKey.substringBefore('#')
@@ -186,9 +188,14 @@ object AlipayBillWriter {
                 val funding = row.funding
                 val direction = if (row.isCredit) TxType.INCOME else TxType.EXPENSE
                 if (row.payment != null && funding.kind == Kind.BANK && !isBalanceRecharge(row.merchantRaw)) {
-                    val bank = AlipayOrderMatcher.bankOriginal(db, row)
-                    if (bank != null) {
-                        link(bank.id, "order_bank")
+                    val posting = AlipayOrderMatcher.post(db, this, row, account.id, rulesJson, audit,
+                        cardOrders[row.amountCents].orEmpty())
+                    if (posting != null) {
+                        link(posting.id, if (posting.inserted) "insert" else "order_bank")
+                        if (posting.inserted) {
+                            inserted++
+                            continue
+                        }
                     } else {
                         dao.addReview(SyncReviewEntity(key, account.id, row.amountCents, row.occurredAt,
                             row.merchantRaw, false, false, 0L, fundingHint = funding.hint))
@@ -223,7 +230,7 @@ object AlipayBillWriter {
                     !row.isCredit &&
                     txType == TxType.TRANSFER &&
                     !isBalanceRecharge(row.merchantRaw) &&
-                    CampusTransferRules.isRechargeMerchant(row.merchantRaw)
+                    CampusTransferRules.isLegacyTopUp(row.merchantRaw)
                 ) {
                     db.accountDao().findByAccountKey("NEU_CAMPUS")?.takeIf { it.isEnabled }?.id
                 } else {

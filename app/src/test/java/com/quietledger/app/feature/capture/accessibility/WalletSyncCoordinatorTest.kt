@@ -16,7 +16,7 @@ import java.time.ZoneId
 class WalletSyncCoordinatorTest {
 
     @Test
-    fun testSequentialRunnerExecutesThreeInStrictOrderAndIsolatesFailures() = runBlocking {
+    fun testSequentialRunnerExecutesTwoInStrictOrderAndIsolatesFailures() = runBlocking {
         val log = mutableListOf<String>()
         val results = WalletSyncCoordinator.syncAllSequential(
             pauseBetweenStepsMs = 0L,
@@ -33,19 +33,18 @@ class WalletSyncCoordinatorTest {
         }
         assertEquals(
             listOf(
-                "start:1/3:WECHAT", "run:WECHAT",
-                "start:2/3:ALIPAY", "run:ALIPAY",
-                "start:3/3:BANK_CARD", "run:BANK_CARD",
+                "start:1/2:WECHAT", "run:WECHAT",
+                "start:2/2:ALIPAY", "run:ALIPAY",
             ),
             log,
         )
-        assertEquals(3, results.size)
+        assertEquals(2, results.size)
         assertTrue(results[0].summary.contains("异常"))
         val summary = WalletSyncCoordinator.summarizeAll(results)
-        assertTrue(summary.contains("新增 5 笔"))
+        assertTrue(summary.contains("新增 3 笔"))
     }
 
-    @Test fun enabledSubsetsAreOrderedAndNonCmbCardsNeverLaunchCmb() {
+    @Test fun enabledSubsetsAreOrderedAndNoBankStartsAnApp() {
         val bank = AccountEntity(name = "储蓄卡", type = AccountType.BANK_CARD, kind = AccountKind.ASSET,
             accountKey = "BANK_5012", bankName = "平安银行")
         val cmb = bank.copy(accountKey = "BANK_4601", bankName = "招商银行")
@@ -53,15 +52,14 @@ class WalletSyncCoordinatorTest {
             bank.copy(type = AccountType.CAMPUS_CARD, accountKey = "NEU_CAMPUS"),
             bank.copy(type = AccountType.WECHAT_BALANCE, accountKey = "WECHAT_BALANCE"),
             bank.copy(type = AccountType.ALIPAY_BALANCE, accountKey = "ALIPAY_BALANCE"), cmb)
-        val order = listOf(WalletSyncTarget.WECHAT, WalletSyncTarget.ALIPAY, WalletSyncTarget.BANK_CARD)
+        val order = listOf(WalletSyncTarget.WECHAT, WalletSyncTarget.ALIPAY)
         for (mask in 0..15) {
             val enabled = accounts.mapIndexed { idx, a -> a.copy(isEnabled = mask and (1 shl idx) != 0) }
             val expected = order.filterIndexed { idx, _ -> enabled[idx + 1].isEnabled }
             assertEquals(expected, WalletSyncCoordinator.enabledTargets(enabled.reversed() + bank))
         }
-        assertEquals(listOf(WalletSyncTarget.BANK_CARD),
-            WalletSyncCoordinator.enabledTargets(listOf(cmb, bank.copy(accountKey = "CMB_4602", bankName = null))))
-        assertEquals(120_000L, WalletSyncCoordinator.batchTimeout(WalletSyncTarget.BANK_CARD))
+        assertTrue(WalletSyncCoordinator.enabledTargets(listOf(cmb, bank.copy(accountKey = "CMB_4602", bankName = null))).isEmpty())
+        assertEquals(32_000L, WalletSyncCoordinator.batchTimeout(WalletSyncTarget.WECHAT))
         assertEquals(32_000L, WalletSyncCoordinator.batchTimeout(WalletSyncTarget.ALIPAY))
         assertEquals("当前没有开启可同步的钱包", WalletSyncCoordinator.summarizeAll(emptyList()))
     }
@@ -70,11 +68,11 @@ class WalletSyncCoordinatorTest {
         val old = AccountEntity(name = "旧账户", type = AccountType.CAMPUS_CARD,
             kind = AccountKind.ASSET, accountKey = "NEU_CAMPUS", isEnabled = true)
         assertTrue(WalletSyncCoordinator.enabledTargets(listOf(old)).isEmpty())
-        assertEquals(setOf("WECHAT", "ALIPAY", "BANK_CARD"), WalletSyncTarget.entries.map { it.name }.toSet())
+        assertEquals(setOf("WECHAT", "ALIPAY"), WalletSyncTarget.entries.map { it.name }.toSet())
     }
 
     @Test
-    fun testHomePresenterLeavesHistoricalWalletManualAndAllThreeActiveTargetsAvailable() {
+    fun testHomePresenterAllowsOnlyTwoWalletSyncButtons() {
         val accounts = listOf(
             Account(1L, "招商银行卡", AccountType.BANK_CARD, AccountKind.ASSET, "CMB_4601", "招商银行", "4601", null),
             Account(7L, "平安银行[5012]", AccountType.BANK_CARD, AccountKind.ASSET, "BANK_5012", "平安银行", "5012", null),
@@ -86,12 +84,12 @@ class WalletSyncCoordinatorTest {
         val state = HomePresenter.present(accounts, emptyMap(), emptyList(), null, 1_795_850_000_000L, ZoneId.of("Asia/Shanghai"))
         assertEquals(5, state.wallets.size)
         assertEquals(
-            listOf(WalletSyncTarget.BANK_CARD, WalletSyncTarget.WECHAT, WalletSyncTarget.ALIPAY, null, null),
+            listOf(null, WalletSyncTarget.WECHAT, WalletSyncTarget.ALIPAY, null, null),
             state.wallets.map { it.syncTarget },
         )
         assertEquals("校园卡", state.wallets.single { it.isCampus }.name)
-        assertNull(state.bankCards.single { it.accountId == 7L }.syncTarget)
-        for (banks in listOf(listOf(accounts[1]), listOf(accounts[1], accounts[1].copy(id = 8)))) {
+        assertTrue(state.bankCards.all { it.syncTarget == null })
+        for (banks in listOf(listOf(accounts[0]), listOf(accounts[1]), listOf(accounts[0], accounts[1]))) {
             val other = HomePresenter.present(banks, emptyMap(), emptyList(), null, 1_795_850_000_000L)
             assertTrue(other.wallets.all { it.syncTarget == null })
         }

@@ -486,7 +486,7 @@ private fun PrivacyAboutSheet(onDismiss: () -> Unit) {
             QuietLedgerText("Pebble · 隐私说明", token = TypeTokens.sheetTitle, color = colors.label, tabular = false)
             QuietLedgerText(
                 "账本与同步诊断记录保存在本机。同步诊断只记录流程、耗时和统计结果，不写入金额、交易时间、商户或账号。备份和导出文件由你选择保存位置，请妥善保管。\n\n" +
-                    "授权后，Pebble 从支持的应用通知和页面读取交易信息。同步时可在微信、支付宝和招行自动翻页或打开账单。可在系统设置中关闭通知使用权或无障碍服务。\n\n" +
+                    "通知使用权用于识别支付和银行卡动账通知。无障碍服务只用于微信、支付宝，可在同步时翻页并核对支付宝付款方式，不会打开银行应用。两项授权都可在系统设置中关闭。\n\n" +
                     "Pebble 没有联网或查看网络状态的权限。支付应用仍可能需要联网。选择云盘作为备份或导出位置时，文件可由对应的存储服务同步。",
                 token = TypeTokens.footnote,
                 color = colors.labelSecondary,

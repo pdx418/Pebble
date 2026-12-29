@@ -1,6 +1,8 @@
 package com.quietledger.app.feature.capture
 
 import com.quietledger.app.core.database.AppDatabase
+import com.quietledger.app.core.engine.fusion.CaptureRole
+import com.quietledger.app.feature.capture.accessibility.AlipayOrderMatcher
 import com.quietledger.app.core.database.BankCardLookup
 import com.quietledger.app.core.database.entity.AccountEntity
 import com.quietledger.app.core.database.entity.RawCaptureEventEntity
@@ -60,8 +62,25 @@ internal object BankNotificationLedger {
             }
             if (event.kind == Kind.REFUND) return@withIngestLock refund(db, card.id, event, token).first
 
-            val sameCard = cardMatches(db, review)
+            val orders = if (event.kind == Kind.DEBIT) AlipayOrderMatcher.pendingDebits(db, card.id,
+                event.amountCents, event.occurredAt, event.merchantRaw, event.channel) else emptyList()
+            val sameCard = cardMatches(db, review).filterNot {
+                event.kind == Kind.DEBIT && CmbNotificationGuard.otherWallet(it, event.channel)
+            }
             val wallet = BankWalletMatcher.walletCandidates(db, event)
+            if (orders.isNotEmpty()) {
+                val order = orders.singleOrNull()
+                if (order?.confirmed == true && wallet.isEmpty() && sameCard.all { it.id == order.tx.id }) {
+                    val id = order.tx.id
+                    check(dao.addCaptureRole(id, CaptureRole.BANK_NOTIFY.bit) == 1)
+                    dao.addReview(review.copy(originTxId = id, resolved = true))
+                    audit(db, event.copy(channel = PayChannel.ALIPAY), token, "merge", id)
+                    return@withIngestLock Outcome.MERGED
+                }
+                dao.addReview(review.copy(originTxId = order?.tx?.id ?: 0L))
+                audit(db, event, token, "held", null)
+                return@withIngestLock Outcome.HELD
+            }
             if (sameCard.isNotEmpty() || wallet.size > 1 || wallet.singleOrNull()?.confident == false) {
                 val origin = (sameCard + wallet.map { it.tx }).singleOrNull()?.id
                 dao.addReview(review.copy(originTxId = origin ?: 0L))
@@ -100,12 +119,17 @@ internal object BankNotificationLedger {
         val ids = choices(event, db.accountDao().getEnabled()).map { it.id }
             .filter { review.accountId == 0L || review.accountId == it }
         val same = ids.flatMap { cardMatches(db, review.copy(accountId = it)) }
+            .filterNot { event.kind == Kind.DEBIT && CmbNotificationGuard.otherWallet(it, event.channel) }
         if (review.accountId == 0L || ids.isEmpty()) return same
-        return same + BankWalletMatcher.walletCandidates(db, event).map { it.tx }
+        val orders = if (event.kind == Kind.DEBIT) AlipayOrderMatcher.pendingDebits(db, review.accountId,
+            event.amountCents, event.occurredAt, event.merchantRaw, event.channel).map { it.tx } else emptyList()
+        return (same + orders + BankWalletMatcher.walletCandidates(db, event).map { it.tx }).distinctBy { it.id }
     }
 
     private suspend fun insert(db: AppDatabase, card: Long, event: BankMovement, token: String): Long {
-        val target = if (event.kind == Kind.DEBIT) CmbCaptureCoordinator.campusTarget(db, event.merchantRaw) else null
+        val schoolPurchase = event.channel == PayChannel.WECHAT && WeChatCmbMatcher.isCampusSale(event.merchantRaw)
+        val target = if (event.kind == Kind.DEBIT && !schoolPurchase)
+            CmbCaptureCoordinator.campusTarget(db, event.merchantRaw) else null
         val credit = event.kind == Kind.CREDIT
         val signal = CaptureSignal(
             source = CaptureSource.BANK_APP_NOTIF, packageName = event.bank.packageName,
@@ -124,6 +148,7 @@ internal object BankNotificationLedger {
         )
         val result = UnifiedLedgerWriter.ingestInTx(db, signal)
         check(result is UnifiedLedgerWriter.ItemOutcome.Inserted)
+        if (!credit && event.channel != null) check(db.transactionDao().linkPayment(result.entity.id, event.channel.name) == 1)
         audit(db, event, token, "insert", result.entity.id)
         if (!credit) BankWalletMatcher.linkPendingAlipayOrder(db, event, result.entity.id)
         return result.entity.id
@@ -168,7 +193,10 @@ internal object BankNotificationLedger {
                 val channel = if (cards.none { it.id == tx.accountId || it.id == tx.targetAccountId }) {
                     val card = cards.singleOrNull { it.id == review.accountId } ?: return@withIngestLock false
                     BankWalletMatcher.moveToCard(db, tx, card.id, event)
-                } else event.channel
+                } else {
+                    check(dao.addCaptureRole(tx.id, CaptureRole.BANK_NOTIFY.bit) == 1)
+                    if (tx.alipayBillKey != null) PayChannel.ALIPAY else event.channel
+                }
                 audit(db, event.copy(channel = channel), token, "confirmed", tx.id)
                 tx.id
             } else {

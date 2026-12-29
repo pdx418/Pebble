@@ -202,11 +202,11 @@ private fun MasterBanner(masterEnabled: Boolean) {
     StatusBanner(
         icon = if (masterEnabled) GlyphKind.CHECK else GlyphKind.SCAN,
         tint = if (masterEnabled) colors.green else colors.orange,
-        title = if (masterEnabled) "无障碍总开关已开启" else "无障碍总开关是关的",
+        title = if (masterEnabled) "无障碍总开关已开启" else "无障碍总开关已关闭",
         body = if (masterEnabled) {
-            "各项服务按自己的开关状态工作。"
+            "无障碍用于微信和支付宝。银行卡动账由通知使用权单独处理。"
         } else {
-            "即使下面某个服务单独开着，只要总开关关闭，它就完全不会工作。这是最容易被忽略的一种「看起来开了其实没开」。"
+            "微信和支付宝的页面读取与自动翻页已停用。只记银行卡动账时，添加银行卡并开启通知使用权即可。"
         },
     )
 }

@@ -13,7 +13,9 @@ object CmbParser {
     private val VERB_AMOUNT_REGEX = Regex("(?:快捷支付|扣款|消费|支出|已支付|支付)\\s*([0-9][0-9,]*(?:\\.[0-9]{1,2})?)\\s*元")
     private val YUAN_AMOUNT_REGEX = Regex("[¥￥]\\s*([0-9][0-9,]*(?:\\.[0-9]{1,4})?)")
     private val BRACKET_MERCHANT_REGEX = Regex("在【([^】]+)】")
-    private val MERCHANT_REGEX = Regex("(?:商户名称|商户|交易对象|收款方|付款方|对方)[:：]?\\s*([^\\s，,。;；、]+)")
+    private val MERCHANT_REGEX = Regex("""(?:商户名称|商户|交易对象|收款方|付款方|对方)[:：]?\s*([^\s，,。;；、]+)""")
+    private val MEMO_REGEX = Regex("""(?:交易备注|交易摘要)\s*[:：]\s*((?:财付通|財付通|微信支付|支付宝|支付寶)[^\s，,。;；、]*)""")
+    private val FUNDING_REGEX = Regex("""(?:通过|使用|支付渠道[:：]?|交易渠道[:：]?|支付方式[:：]?)\s*(财付通[-－—]微信支付|微信支付|财付通|支付宝)""")
     private val CREDIT_PREFIX_REGEX = Regex("^(.+?)已于")
     private val DEBIT_KEYWORDS = listOf("快捷支付", "扣款", "消费", "支出", "已支付", "付款成功", "支付")
     private val CREDIT_BLOCKING_DEBITS = listOf("快捷支付", "扣款", "消费", "支出", "已支付", "付款成功")
@@ -75,7 +77,7 @@ object CmbParser {
         return NotifyEvent.CmbDebit(
             cardLast4 = cardLast4,
             amountCents = amountCents,
-            merchantRaw = extractMerchant(text),
+            merchantRaw = debitMerchant(text),
             occurredAt = payload.postTime,
             packageName = payload.packageName,
             isRepayment = REPAYMENT_KEYWORDS.any { text.contains(it) }
@@ -123,6 +125,14 @@ object CmbParser {
     }
 
     private val REFUND_NOT_DONE = listOf("退款失败", "申请退款", "退款申请", "退款中", "拒绝退款")
+
+    private fun debitMerchant(text: String): String {
+        val memo = MEMO_REGEX.find(text)?.groupValues?.get(1).orEmpty()
+        val merchant = memo.ifBlank { extractMerchant(text) }.replace("財付通", "财付通").replace("支付寶", "支付宝")
+        val route = FUNDING_REGEX.find(text)?.groupValues?.get(1) ?: return merchant
+        // 保留通知明确标出的渠道，不从店名中间的“微信”猜测。冲突的渠道交给后续规则排除。
+        return if (merchant.isBlank()) route else "$route-$merchant"
+    }
 
     private fun extractMerchant(text: String): String =
         BRACKET_MERCHANT_REGEX.find(text)?.groupValues?.get(1)?.trim()

@@ -63,8 +63,8 @@ object CapturePermissions {
     )
 
     private val SUBTITLES = mapOf(
-        Item.NOTIFICATION to "电商 / 支付通知",
-        Item.PAYMENT to "微信 / 支付宝 / 招行",
+        Item.NOTIFICATION to "银行 / 支付 / 电商通知",
+        Item.PAYMENT to "微信 / 支付宝",
     )
 
     @Volatile
@@ -108,25 +108,19 @@ object CapturePermissions {
         return Snapshot(master, entries)
     }
 
-    /** 首页警告横幅文案；全部生效或仅处于冷启动 20 秒绑定宽限期内时返回 null。 */
+    /** 只开通知也能记银行卡动账。主动选择了账单读取但未连上时，仍提醒检查服务。 */
     fun warningText(
         context: Context,
         withinGrace: Boolean = isWithinColdStartGrace(),
         snap: Snapshot = snapshot(context),
     ): String? {
-        if (snap.allEffective) return null
-        val hasDisabled = snap.entries.any { it.state == State.DISABLED }
-        val hasNotRunning = snap.entries.any { it.state == State.ENABLED_BUT_NOT_RUNNING }
-        return when {
-            !snap.masterEnabled ->
-                "无障碍总开关未开启（${snap.effectiveCount}/${snap.entries.size} 生效），点击前往设置"
-            hasNotRunning && !withinGrace && !hasDisabled ->
-                "无障碍开关在但未连上系统（${snap.effectiveCount}/${snap.entries.size} 生效），请点此进设置关一次再重开"
-            hasNotRunning && !withinGrace ->
-                "自动采集未就绪：有未开启或未连上的服务（${snap.effectiveCount}/${snap.entries.size} 生效），点击处理"
-            hasDisabled ->
-                "自动采集未完整开启（${snap.effectiveCount}/${snap.entries.size} 生效），点击前往检查"
-            else -> null
+        val notification = snap.entries.first { it.item == Item.NOTIFICATION }
+        val wallet = snap.entries.first { it.item == Item.PAYMENT }
+        return when (wallet.state) {
+            State.DISABLED -> if (notification.isEffective) null else "自动采集未开启，可按需启用通知或账单同步"
+            State.BLOCKED_BY_MASTER -> "微信和支付宝账单读取已暂停，请检查无障碍总开关"
+            State.ENABLED_BUT_NOT_RUNNING -> if (withinGrace) null else "账单读取服务未连上，请到无障碍设置关一次再重开"
+            State.ENABLED -> if (notification.isEffective) null else "如需识别银行卡动账通知，请开启通知使用权"
         }
     }
 

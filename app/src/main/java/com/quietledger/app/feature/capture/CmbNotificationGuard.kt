@@ -1,6 +1,10 @@
 package com.quietledger.app.feature.capture
 
 import com.quietledger.app.core.database.AppDatabase
+import com.quietledger.app.core.engine.fusion.CaptureRole
+import com.quietledger.app.core.engine.cmb.CmbQueryParser
+import com.quietledger.app.core.engine.payment.PayChannel
+import com.quietledger.app.feature.capture.accessibility.AlipayOrderMatcher
 import com.quietledger.app.core.database.entity.RawCaptureEventEntity
 import com.quietledger.app.core.database.entity.SyncReviewEntity
 import com.quietledger.app.core.database.entity.TransactionEntity
@@ -19,6 +23,12 @@ object CmbNotificationGuard {
     fun isRepayment(review: SyncReviewEntity) = review.dedupHash.startsWith("${PREFIX}repay:")
     fun transactionHash(review: SyncReviewEntity) = review.dedupHash.substringAfterLast(':')
 
+    internal fun otherWallet(tx: TransactionEntity, channel: PayChannel?): Boolean = when (channel) {
+        PayChannel.WECHAT -> tx.alipayBillKey != null || tx.paymentChannel == PayChannel.ALIPAY.name
+        PayChannel.ALIPAY -> tx.wechatBillKey != null || tx.paymentChannel in setOf("WECHAT", "TENPAY")
+        null -> false
+    }
+
     internal fun onCard(tx: TransactionEntity, card: Long, credit: Boolean): Boolean =
         tx.refundOfTxId == null && when (tx.type) {
             TxType.TRANSFER -> (if (credit) tx.targetAccountId else tx.accountId) == card
@@ -33,7 +43,21 @@ object CmbNotificationGuard {
             .filter { it.linkedTransactionId != null && "decision=held" !in it.rawTextSanitized }
     }
 
-    suspend fun matches(db: AppDatabase, review: SyncReviewEntity) = matches(db, review, recent(db, review))
+    suspend fun matches(db: AppDatabase, review: SyncReviewEntity): List<TransactionEntity> {
+        val nearby = matches(db, review, recent(db, review))
+        return (nearby + alipayOrders(db, review).map { it.tx }).distinctBy { it.id }
+    }
+
+    private suspend fun alipayOrders(db: AppDatabase, review: SyncReviewEntity): List<AlipayOrderMatcher.NoticeMatch> {
+        if (review.isCredit || isRepayment(review)) return emptyList()
+        val channel = when (CmbQueryParser.paymentChannel(review.merchantRaw)) {
+            CmbQueryParser.Channel.ALIPAY -> PayChannel.ALIPAY
+            CmbQueryParser.Channel.UNKNOWN -> null
+            else -> return emptyList()
+        }
+        return AlipayOrderMatcher.pendingDebits(db, review.accountId, review.amountCents,
+            review.occurredAt, review.merchantRaw, channel)
+    }
 
     private suspend fun matches(
         db: AppDatabase, review: SyncReviewEntity, events: List<RawCaptureEventEntity>,
@@ -79,12 +103,31 @@ object CmbNotificationGuard {
             held.originTxId.takeIf { it > 0 })
         val review = SyncReviewEntity(key, card, cents, at, merchant, credit, false, 0L)
         val events = recent(db, review)
-        val nearby = matches(db, review, events).associateBy { it.id }
+        val route = when (CmbQueryParser.paymentChannel(merchant)) {
+            CmbQueryParser.Channel.WECHAT, CmbQueryParser.Channel.TENPAY -> PayChannel.WECHAT
+            CmbQueryParser.Channel.ALIPAY -> PayChannel.ALIPAY
+            else -> null
+        }
+        val nearby = matches(db, review, events)
+            .filterNot { !credit && !repayment && otherWallet(it, route) }.associateBy { it.id }
         for (entry in events) {
             val id = entry.linkedTransactionId ?: continue
             if (id in nearby && "notice=$token " in entry.rawTextSanitized) {
                 return finish(Outcome(id, deduplicated = true), "replay")
             }
+        }
+        val orders = alipayOrders(db, review)
+        if (orders.isNotEmpty()) {
+            val order = orders.singleOrNull()
+            if (order?.confirmed == true && nearby.keys.all { it == order.tx.id }) {
+                val id = order.tx.id
+                check(dao.addCaptureRole(id, CaptureRole.BANK_NOTIFY.bit) == 1)
+                dao.addReview(review.copy(originTxId = id, resolved = true))
+                return finish(Outcome(id, deduplicated = true), "merge")
+            }
+            val origin = order?.tx?.id
+            dao.addReview(review.copy(originTxId = origin ?: 0L))
+            return finish(Outcome(skippedReason = "支付宝银行卡订单待核对"), "held", origin)
         }
         if (nearby.isNotEmpty()) {
             val origin = nearby.keys.singleOrNull()

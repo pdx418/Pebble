@@ -51,6 +51,20 @@ class AlipayDetailScreenTest {
         assertEquals(AlipayFunding.Kind.MIXED, AlipayFunding.detect("餘額+招商銀行(4601)").kind)
     }
 
+    @Test fun paymentMethodUsesVisibleSameRowOnlyAndConflictingMethodsStayUncertain() {
+        val base = fields.filterNot { it.top == 371 } + number + n("付款方式：", 371)
+        val split = listOf(n("廣發銀行", 371, 250), n("儲蓄卡", 371, 475), n("尾號：5623", 372, 670))
+        val hidden = n("招商银行(4601)", 371, 225).copy(visible = false)
+        val view = AlipayDetailScreen(base + split.reversed() + hidden + n("交通银行(9876)", 747, 625))
+        assertEquals(AlipayFunding(AlipayFunding.Kind.BANK, "广发银行", "5623"), view.payment(row)!!.funding)
+        assertEquals("", AlipayDetailScreen(base + split.take(2)).payment(row)!!.funding.last4)
+        val conflict = base + split + n("扣款方式", 732) + n("余额", 732, 420)
+        assertEquals(AlipayFunding.Kind.MIXED, AlipayDetailScreen(conflict).payment(row)!!.funding.kind)
+        assertEquals(AlipayFunding.Kind.MIXED, AlipayFunding.detect("中国银行 + 交通银行(1234)").kind)
+        assertEquals(AlipayFunding.Kind.MIXED, AlipayFunding.detect("招商银行(1234) (5678)").kind)
+        assertNull(AlipayDetailScreen(base + split + n("订单号", 712) + n("7".repeat(28), 712, 358)).payment(row))
+        assertNull(AlipayDetailScreen(base + split + n("已部分退款", 620)).payment(row))
+    }
     @Test fun recheckAcrossNonPaymentRowsAndClippedEdges() {
         fun list(day: String, top: Int, paid: Boolean) = AlipayDetailScreen(listOf(
             n("全部", 120), n("青竹小铺", top, id = "billName"),

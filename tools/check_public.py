@@ -112,6 +112,12 @@ def inspect(path: str, contents: bytes, *, index: bool) -> list[str]:
         return ["not UTF-8"]
     if "\0" in text:
         return ["unexpected binary content"]
+    # Kotlin's qualified this can look like an email. Restrict the exception to a method
+    # call in a test assignment using this file's own class as the receiver label.
+    if path.startswith("app/src/test/") and path.endswith("Test.kt"):
+        owner = re.escape(Path(path).stem)
+        if re.search(rf"(?m)^class {owner}\b", text):
+            text = re.sub(rf"(?m)^([ \t]*val \w+ = this)@(?={owner}\.\w+\()", r"\1 ", text)
     issues = findings(text)
     if index and (path.startswith("app/src/main/") or path.endswith(".gradle.kts")):
         if re.search(r"(?i)onnxruntime|webvpn\.neu\.edu\.cn|\.engine\.ocr\b|CampusEcard(?:ApiClient|SyncWorker|LoginScreen)", text):

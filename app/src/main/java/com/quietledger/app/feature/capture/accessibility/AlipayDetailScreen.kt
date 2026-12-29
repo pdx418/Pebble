@@ -86,11 +86,20 @@ internal class AlipayDetailScreen(val nodes: List<Node>) {
         }
     }
 
+    private fun values(key: Node) = nodes.filter { it !== key && it.visible &&
+        it.left >= key.right && it.value.isNotBlank() && it.value !in setOf("复制", "複製") &&
+        kotlin.math.abs(it.center - key.center) <= 20 }.sortedBy { it.left }.map { it.value.trim() }.distinct()
+
     private fun field(vararg labels: String): String {
-        val key = nodes.firstOrNull { it.value.trimEnd('：', ':') in labels } ?: return ""
-        return nodes.filter { it !== key && it.left >= key.right && it.value.isNotBlank() &&
-            it.value !in setOf("复制", "複製") && kotlin.math.abs(it.center - key.center) <= 20 }
-            .minByOrNull { it.left }?.value.orEmpty()
+        val keys = nodes.filter { it.visible && it.value.trimEnd('：', ':') in labels }
+        return keys.mapNotNull { values(it).firstOrNull() }.distinct().singleOrNull().orEmpty()
+    }
+
+    // 部分版本把银行名称、卡种和尾号拆成同一行的多个节点。只读取付款方式对应的行。
+    private fun method(): String {
+        val keys = nodes.filter { it.visible && it.value.trimEnd('：', ':') in METHOD }
+        val lines = keys.map { values(it).joinToString(" ") }.filter { it.isNotBlank() }.distinct()
+        return if (lines.size > 1) "组合支付" else lines.singleOrNull().orEmpty()
     }
 
     val more: Node? get() {
@@ -115,17 +124,19 @@ internal class AlipayDetailScreen(val nodes: List<Node>) {
         val title = nodes.firstOrNull { it.top in 125..211 && it.value.isNotBlank() &&
             it.value !in TITLES && it.value !in SUCCESS && it.bottom <= total(row)!!.top }?.value.orEmpty()
         return AlipayPayment.parse(row, paidAt!!, total(row)!!.value,
-            field("付款方式", "支付方式", "扣款方式", "付款渠道"),
+            method(),
             field("订单号", "訂單號", "交易号", "交易號", "交易单号", "交易單號", "支付宝交易号", "支付寶交易號"),
             field("收款方全称", "收款方全稱", "商家全称", "商家全稱", "商户全称", "商戶全稱", "收款方"),
             title, nodes.any { it.value in SUCCESS }, nodes.any { it.value in REFUND })
     }
 
     private companion object {
+        val METHOD = setOf("付款方式", "支付方式", "扣款方式", "付款渠道", "支付渠道")
         val TITLES = setOf("账单详情", "賬單詳情", "帳單詳情", "交易详情", "交易詳情")
         val MANAGEMENT = setOf("账单管理", "賬單管理", "帳單管理")
         val SUCCESS = setOf("交易成功", "支付成功", "付款成功", "转账成功", "轉賬成功", "轉帳成功", "已完成", "还款成功", "還款成功")
-        val REFUND = setOf("已退款", "退款成功", "全部退款", "退款完成", "退款中", "已全额退款", "已全額退款", "交易关闭", "交易關閉")
+        val REFUND = setOf("已退款", "部分退款", "已部分退款", "退款成功", "全部退款", "退款完成", "退款中",
+            "已全额退款", "已全額退款", "交易关闭", "交易關閉")
         val BLOCKED = listOf("输入支付密码", "輸入支付密碼", "安全验证", "安全驗證", "请验证身份", "請驗證身份",
             "人脸识别验证", "請完成驗證", "指纹验证", "指紋驗證", "登录支付宝", "登錄支付寶", "正在共享屏幕")
     }

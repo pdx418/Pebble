@@ -1,6 +1,7 @@
 package com.quietledger.app.feature.capture
 
 import com.quietledger.app.core.database.AppDatabase
+import com.quietledger.app.core.database.BankCardLookup
 import com.quietledger.app.core.database.entity.SyncReviewEntity
 import com.quietledger.app.feature.ledger.ledger.ReceivedRefund
 import com.quietledger.app.feature.ledger.ledger.RefundOption
@@ -172,16 +173,22 @@ object AccountRefundLedger {
     }
 
     private const val REVIEW_PREFIX = "refund:"
+    private const val WECHAT_REFUND_ACCOUNT = "微信退款待核对付款账户"
+    fun requiresRefundOrigin(review: SyncReviewEntity) = isRefundReview(review.dedupHash) &&
+        review.fundingHint == WECHAT_REFUND_ACCOUNT
+
     fun isRefundReview(hash: String) = hash.startsWith(REVIEW_PREFIX)
     internal suspend fun hasReview(db: AppDatabase, hash: String) =
         db.transactionDao().review(REVIEW_PREFIX + hash) != null
 
     internal suspend fun holdRefund(
         db: AppDatabase, accountId: Long, cents: Long, at: Long, title: String, hash: String,
+        wechatAccountUncertain: Boolean = false,
     ) {
         val name = if (AccountRefundRules.isExplicitRefund(title)) title else "$title-退款"
         db.transactionDao().addReview(SyncReviewEntity(
             REVIEW_PREFIX + hash, accountId, cents, at, name, true, false, 0L,
+            fundingHint = if (wechatAccountUncertain) WECHAT_REFUND_ACCOUNT else "",
         ))
     }
 
@@ -204,7 +211,26 @@ object AccountRefundLedger {
 
     suspend fun reviewOptions(
         db: AppDatabase, review: SyncReviewEntity, groups: Map<String, Set<String>> = emptyMap(),
-    ) = ReceivedRefund.options(db, reviewRow(review), manualSearch = true, groups = groups)
+    ): List<RefundOption> {
+        val refund = reviewRow(review)
+        if (!requiresRefundOrigin(review)) return ReceivedRefund.options(db, refund, manualSearch = true, groups = groups)
+        // 微信只提供了商户，未说明退到哪张卡。按每个可能的原账户独立计算已有退款和可退额。
+        val nearby = db.transactionDao().findBetween(review.occurredAt - TimeWindows.refundWindowMs(),
+            review.occurredAt + RefundRules.DIRECTION_TOLERANCE_MS)
+        val merchant = AccountRefundRules.stripRefundWords(review.merchantRaw)
+        val candidates = WeChatCmbMatcher.refundCandidates(nearby, review.amountCents, merchant)
+            .groupBy { it.accountId }
+        return db.accountDao().getEnabled().flatMap { account ->
+            val rows = candidates[account.id] ?: return@flatMap emptyList()
+            if (account.id != review.accountId && !BankCardLookup.isEnabledBankCard(account)) return@flatMap emptyList()
+            val ids = rows.mapTo(mutableSetOf()) { it.id }
+            val label = listOfNotNull(account.name, account.cardLast4?.takeUnless(account.name::contains)).joinToString(" ")
+            ReceivedRefund.options(db, refund.copy(accountId = account.id), manualSearch = true, groups = groups)
+                .filter { it.originId in ids }.map {
+                    it.copy(merchant = "$label · ${it.merchant}", search = "$label ${it.search}")
+                }
+        }.sortedByDescending { it.timestamp }
+    }
 
     /** 核对前不写流水。原单可退额和钱包状态在事务内重查，关联失败则整笔回滚。 */
     suspend fun resolveReview(
@@ -221,17 +247,20 @@ object AccountRefundLedger {
                 dao.resolveReview(hash, known.id)
                 return@withIngestLock true
             }
-            val account = db.accountDao().findById(row.accountId)?.takeIf { it.isEnabled }
-                ?: return@withIngestLock false
+            val selectAccount = requiresRefundOrigin(review)
+            if (selectAccount && originId == null) return@withIngestLock false
             val option = originId?.let { id ->
                 reviewOptions(db, review, groups).singleOrNull {
                     it.originId == id && (expected == null || it == expected)
                 } ?: return@withIngestLock false
             }
             val origin = option?.let { dao.findById(it.originId) ?: return@withIngestLock false }
+            val accountId = if (selectAccount) requireNotNull(origin).accountId else row.accountId
+            val account = db.accountDao().findById(accountId)?.takeIf { it.isEnabled }
+                ?: return@withIngestLock false
             val apply = account.balanceCents != null && (origin == null || origin.balanceApplied)
             val id = dao.insert(row.copy(
-                balanceApplied = apply, refundOfTxId = origin?.id,
+                accountId = accountId, balanceApplied = apply, refundOfTxId = origin?.id,
                 categoryId = origin?.categoryId ?: row.categoryId, excludeFromStats = origin == null,
                 effectiveAmountCents = if (option?.crossMonth == false) option.incomeCents else 0L,
             ))

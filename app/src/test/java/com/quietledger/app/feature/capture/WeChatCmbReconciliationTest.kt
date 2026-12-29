@@ -1,12 +1,8 @@
 package com.quietledger.app.feature.capture
 
-import android.accessibilityservice.AccessibilityService
 import android.content.Context
-import android.graphics.Rect
-import android.view.accessibility.AccessibilityNodeInfo
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
-import com.google.android.accessibility.selecttospeak.SelectToSpeakService
 import com.quietledger.app.core.backup.BackupRepository
 import com.quietledger.app.core.backup.RestoreResult
 import com.quietledger.app.core.database.AppDatabase
@@ -16,10 +12,11 @@ import com.quietledger.app.core.engine.cmb.CmbQueryMatcher
 import com.quietledger.app.core.engine.cmb.CmbQueryParser
 import com.quietledger.app.core.engine.ledger.StatsRules
 import com.quietledger.app.core.engine.wechat.WeChatBillRowParser
-import com.quietledger.app.core.engine.wechat.WeChatPaymentDetail
 import com.quietledger.app.core.model.AccountKind
 import com.quietledger.app.core.model.AccountType
 import com.quietledger.app.core.model.LedgerZone
+import com.quietledger.app.core.engine.notify.CmbParser
+import com.quietledger.app.core.engine.notify.NotificationPayload
 import com.quietledger.app.core.engine.notify.NotifyEvent
 import com.quietledger.app.core.engine.notify.PackageWhitelist
 import com.quietledger.app.core.engine.payment.PayChannel
@@ -28,9 +25,7 @@ import com.quietledger.app.core.engine.payment.PaymentKind
 import com.quietledger.app.core.model.ReviewStatus
 import com.quietledger.app.core.model.TxType
 import com.quietledger.app.core.work.CleanupRunner
-import com.quietledger.app.feature.capture.accessibility.AccessibilityNodes
 import com.quietledger.app.feature.capture.accessibility.CmbBillWriter
-import com.quietledger.app.feature.capture.accessibility.WeChatDetailReader
 import com.quietledger.app.feature.capture.accessibility.WeChatAccessibilityCoordinator
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -40,9 +35,7 @@ import org.junit.Assert.*
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
-import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
-import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import java.time.LocalDateTime
 
@@ -399,59 +392,52 @@ class WeChatCmbReconciliationTest {
         assertEquals(10000L, balance(card))
     }
 
-    private fun receipt(method: String = "招商銀行儲蓄卡(1234)", time: String = "12:20:15", name: String = shop) =
-        listOf(name, "-11.88", "目前狀態", "支付成功", "支付時間", "2026/06/08 $time",
-            "商家全稱", name, "收單機構", "财付通支付科技有限公司", "支付方式", method, "支付说明",
-            "优先支付方式零钱余额不足，已自动更换支付方式完成支付", "交易單號", "9000000000000000000000000001")
-
-    @Test fun ordinaryWalletFirstDoesNotOpenEveryDetail() = runBlocking {
+    @Test fun ordinaryWalletFirstLinksOneBankEntryAndKeepsOtherPurchases() = runBlocking {
         val rows = page(shop, "点心铺", "小书屋")
         WeChatAccessibilityCoordinator.handleBillRows(db, rows, now)
-        assertTrue(WeChatCmbMatcher.pendingRows(db, rows).isEmpty())
+        assertTrue(dao.reviews().isEmpty())
         bank()
-        assertTrue(WeChatCmbMatcher.pendingRows(db, rows).isEmpty())
+        assertTrue(dao.reviews().isEmpty())
+        assertEquals(card, dao.findByWechatBill(rows.first().dedupHash)!!.accountId)
         assertEquals(3, dao.count())
     }
 
-    @Test fun onlyTheAmbiguousOrderIsSelectedAndDetailsCanClearTenpay() = runBlocking {
+    @Test fun onlyTheAmbiguousOrderNeedsReviewAndUserCanClearTenpay() = runBlocking {
         bank(detail("财付通-$shop"))
         val rows = page(shop, "茶铺")
         WeChatAccessibilityCoordinator.handleBillRows(db, rows, now)
-        val target = WeChatCmbMatcher.pendingRows(db, rows).single()
-        assertEquals(shop, target.title)
-        val proof = WeChatPaymentDetail.parse(receipt(), target)!!
-        assertEquals("1234", proof.cardLast4)
-        assertEquals(at + 15_000L, proof.paidAt)
-        assertEquals(0, WeChatCmbMatcher.confirmDetail(db, target, proof))
+        val target = rows.first()
+        val review = dao.reviews().single()
+        assertEquals(shop, review.merchantRaw)
+        val bankId = this@WeChatCmbReconciliationTest.rows().single { it.accountId == card }.id
+        assertTrue(WalletNotificationGuard.resolve(db, review.dedupHash, bankId))
         assertEquals(card, dao.findByWechatBill(target.dedupHash)!!.accountId)
         assertTrue(dao.reviews().isEmpty())
-        assertTrue(WeChatCmbMatcher.pendingRows(db, rows).isEmpty())
         assertEquals(2, dao.count())
     }
 
-    @Test fun tenpayAfterWalletUsesDetailsInTheNextWechatSync() = runBlocking {
+    @Test fun tenpayAfterWalletStaysInInboxUntilExplicitChoice() = runBlocking {
         wallet()
         bank(detail("财付通-$shop"))
-        val target = WeChatCmbMatcher.pendingRows(db, page()).single()
-        val proof = WeChatPaymentDetail.parse(receipt(), target)!!
-        WeChatCmbMatcher.confirmDetail(db, target, proof)
+        wallet()
+        val pending = dao.reviews().single()
+        assertEquals(WeChatCmbMatcher.CARD_REVIEW, pending.fundingHint)
+        assertTrue(CmbBillWriter.resolveDuplicate(db, pending.dedupHash, rows().single().id))
         bank(detail("财付通-$shop"))
         wallet()
         assertSingle()
     }
 
-    @Test fun secondAndTailMustBothMatchBeforeClaimingOneOfTwoCards() = runBlocking {
+    @Test fun twoSameMinuteCardsRequireExplicitSelection() = runBlocking {
         val other = addCard("5678")
         bank(detail(), detail(time = "12:20:33", tail = "5678"))
         wallet()
-        val row = WeChatCmbMatcher.pendingRows(db, page()).single()
-        for (bad in listOf(receipt("招商银行储蓄卡(5678)"), receipt(time = "12:20:35"))) {
-            WeChatCmbMatcher.confirmDetail(db, row, WeChatPaymentDetail.parse(bad, row)!!)
-            assertNull(dao.findByWechatBill(row.dedupHash))
-            assertEquals(1, dao.reviews().size)
-        }
-        val right = receipt("招商银行储蓄卡(5678)", time = "12:20:33")
-        WeChatCmbMatcher.confirmDetail(db, row, WeChatPaymentDetail.parse(right, row)!!)
+        val row = page().single()
+        val pending = dao.reviews().single()
+        assertNull(dao.findByWechatBill(row.dedupHash))
+        assertFalse(WalletNotificationGuard.resolve(db, pending.dedupHash, Long.MAX_VALUE))
+        assertEquals(1, dao.reviews().size)
+        assertTrue(WalletNotificationGuard.resolve(db, pending.dedupHash, rows().single { it.accountId == other }.id))
         assertEquals(other, dao.findByWechatBill(row.dedupHash)!!.accountId)
         assertEquals(2, rows().size)
         assertEquals(10000L, balance(wx))
@@ -461,26 +447,16 @@ class WeChatCmbReconciliationTest {
     @Test fun sameMinuteTwinsCanUseDifferentPaymentMethods() = runBlocking {
         bank()
         wallet(shop, shop)
-        val (first, second) = WeChatCmbMatcher.pendingRows(db, page(shop, shop))
-        val change = WeChatPaymentDetail.parse(receipt("零錢").dropLast(1) + "9000000000000000000000000002", first)!!
-        assertNull(change.cardLast4)
-        assertEquals(1, WeChatCmbMatcher.confirmDetail(db, first, change))
-        WeChatCmbMatcher.confirmDetail(db, second, WeChatPaymentDetail.parse(receipt(), second)!!)
+        val pending = dao.reviews()
+        assertEquals(2, pending.size)
+        val bankId = rows().single().id
+        assertTrue(WalletNotificationGuard.resolve(db, pending.first().dedupHash, null))
+        assertTrue(WalletNotificationGuard.resolve(db, pending.last().dedupHash, bankId))
         repeat(2) { wallet(shop, shop); bank() }
         assertEquals(2, rows().size)
         assertEquals(8812L, balance(wx))
         assertEquals(8812L, balance(card))
         assertTrue(dao.reviews().isEmpty())
-    }
-
-    @Test fun unrelatedOrIncompleteDetailNeverAuthorizesAPair() {
-        val row = page().single()
-        for (bad in listOf(receipt("其他银行储蓄卡(1234)"), receipt("零钱不足"), receipt("招商银行"),
-                receipt(time = "12:21:15"), receipt(name = "茶铺"), receipt().dropLast(1),
-                receipt() + listOf("支付方式", "零钱"), receipt().map { if (it == "-11.88") "+11.88" else it },
-                receipt().map { if (it == "支付成功") "支付失败" else it })) {
-            assertNull(WeChatPaymentDetail.parse(bad, row))
-        }
     }
 
     @Test fun manualWalletCalibrationBetweenSyncsIsNotCreditedAgain() = runBlocking {
@@ -536,12 +512,11 @@ class WeChatCmbReconciliationTest {
         val entries = arrayOf(detail(time = "12:20:45"), detail())
         bank(*entries)
         wallet(shop, shop)
-        val pending = WeChatCmbMatcher.pendingRows(db, page(shop, shop))
+        val pending = dao.reviews()
         assertEquals(2, pending.size)
-        for ((i, target) in pending.withIndex()) {
-            val atSecond = if (i == 0) "12:20:45" else "12:20:15"
-            val fields = receipt(time = atSecond).dropLast(1) + "900000000000000000000000000$i"
-            WeChatCmbMatcher.confirmDetail(db, target, WeChatPaymentDetail.parse(fields, target)!!)
+        assertTrue(rows().all { it.wechatBillKey == null })
+        for ((review, tx) in pending.zip(rows())) {
+            assertTrue(WalletNotificationGuard.resolve(db, review.dedupHash, tx.id))
         }
         repeat(2) { bank(*entries); wallet(shop, shop) }
         assertEquals(2, rows().size)
@@ -577,95 +552,6 @@ class WeChatCmbReconciliationTest {
         assertEquals(CmbQueryParser.Channel.ALIPAY, CmbQueryParser.paymentChannel("支付宝-京东支付-$shop"))
         assertEquals(CmbQueryParser.Channel.OTHER, CmbQueryParser.paymentChannel("支付宝-微信支付-$shop"))
         assertEquals(CmbQueryParser.Channel.UNKNOWN, CmbQueryParser.paymentChannel("商场微信支付服务台"))
-    }
-
-    @Suppress("DEPRECATION")
-    private fun screen(
-        labels: List<String>, pkg: String = PackageWhitelist.WECHAT, onClick: ((Int) -> Unit)? = null,
-    ) =
-        AccessibilityNodeInfo.obtain().apply {
-            packageName = pkg
-            isVisibleToUser = true
-            labels.forEachIndexed { index, label ->
-                val node = AccessibilityNodeInfo.obtain().apply {
-                    packageName = pkg
-                    text = label
-                    isClickable = label.contains("按钮")
-                    isVisibleToUser = true
-                    val top = 40 + 64 * index
-                    setBoundsInScreen(Rect(8, top, 208, top + 56))
-                }
-                // Robolectric 的 getChild 返回副本，监听器需在原节点加入树前绑定。
-                if (node.isClickable && onClick != null) shadowOf(node).setOnPerformActionListener { action, _ ->
-                    onClick(action)
-                    true
-                }
-                shadowOf(this).addChild(node)
-            }
-        }
-
-    private fun visitAmbiguousRows(count: Int, leave: Boolean = false, startCancelled: Boolean = false) = runBlocking {
-        val controller = Robolectric.buildService(SelectToSpeakService::class.java).create()
-        try {
-            val service = controller.get()
-            val shadow = shadowOf(service)
-            val labels = listOf("支出￥11.88") + List(count) { "$shop,6月8日12点20分,支出11.88元,按钮" }
-            val actions = mutableListOf<Int>()
-            val page = screen(labels) { action ->
-                actions += action
-                shadow.setRootInActiveWindow(if (leave) screen(receipt(), "other.package") else screen(receipt()))
-            }
-            val sorted = WeChatBillRowParser.parseNodeRows(labels, now).rows
-            val reader = WeChatDetailReader {
-                if (shadow.globalActionsPerformed.size == actions.size) shadow.setRootInActiveWindow(page)
-            }
-            shadow.setRootInActiveWindow(page)
-            val normal = reader.check(db, labels, now, service) { true }
-            assertTrue(normal.onList)
-            assertTrue(actions.isEmpty())
-            bank(detail("财付通-$shop"))
-            WeChatAccessibilityCoordinator.handleBillRows(db, sorted, now)
-            assertEquals(count, dao.reviews().size)
-            val result = reader.check(db, labels, now, service) { !startCancelled }
-            assertFalse(reader.busy)
-            assertTrue(shadow.gesturesDispatched.isEmpty())
-            when {
-                startCancelled || leave -> {
-                    assertFalse(result.onList)
-                    assertEquals(if (leave) 1 else 0, actions.size)
-                    assertTrue(shadow.globalActionsPerformed.isEmpty())
-                    assertEquals(count, dao.reviews().size)
-                }
-                else -> {
-                    assertTrue(result.onList)
-                    assertEquals(List(minOf(count, 4)) { AccessibilityNodeInfo.ACTION_CLICK }, actions)
-                    assertEquals(List(actions.size) { AccessibilityService.GLOBAL_ACTION_BACK }, shadow.globalActionsPerformed)
-                    // 所有模拟详情都使用同一单号，不能认领两次。
-                    assertEquals(count - 1, dao.reviews().size)
-                    assertEquals(10000L, balance(wx))
-                    assertEquals(8812L, balance(card))
-                    val previous = actions.size
-                    reader.check(db, labels, now, service) { true }
-                    assertEquals(previous, actions.size)
-                }
-            }
-        } finally {
-            controller.destroy()
-        }
-    }
-
-    @Test fun simulatedServiceReadsOnlyAmbiguityThenReturnsToTheList() = visitAmbiguousRows(1)
-    @Test fun detailReaderStopsAfterFourAndDoesNotReuseAnOrder() = visitAmbiguousRows(5)
-    @Test fun leavingWechatNeverTriggersBackInAnotherApp() = visitAmbiguousRows(1, leave = true)
-    @Test fun cancelledSyncNeverClicksOrBacksOut() = visitAmbiguousRows(1, startCancelled = true)
-
-    @Test fun offscreenOrChangedListsAreNeverClickedByPosition() {
-        val label = "$shop,6月8日12点20分,支出11.88元,按钮"
-        val root = screen(listOf("支出￥11.88", label, label))
-        val rows = page(shop, shop)
-        assertNull(AccessibilityNodes.wechatRowNode(root, rows, 1, now, 320, 100))
-        assertNull(AccessibilityNodes.wechatRowNode(root, page(), 0, now, 320, 800))
-        assertNotNull(AccessibilityNodes.wechatRowNode(root, rows, 1, now, 320, 800))
     }
 
     @Test fun walletRefundNotificationAndBillAgreeOnTheOriginalCard() = runBlocking {
@@ -744,5 +630,71 @@ class WeChatCmbReconciliationTest {
         wallet()
         bank()
         assertSingle()
+    }
+
+    private suspend fun notification(body: String) {
+        val input = NotificationPayload(PackageWhitelist.CMB, "动账通知", body, postTime = at + 48_000L)
+        val event = CmbParser.parse(input).single()
+        CmbCaptureCoordinator.record(db, event, "")
+    }
+
+    @Test fun wechatAndCmbMemoPairWithoutTransactionQueryOrDetail() = runBlocking {
+        val body = "尾号1234快捷支付人民币11.88元，交易备注：财付通-微信支付-$shop"
+        notification(body)
+        val before = rows().single()
+        assertEquals(shop, before.merchantRaw)
+        assertEquals("WECHAT", before.paymentChannel)
+        repeat(2) { wallet(); notification(body) }
+        assertEquals(before.id, dao.findByWechatBill(page().single().dedupHash)!!.id)
+        assertNull(rows().single().cmbBillKey)
+        assertSingle()
+    }
+
+    @Test fun walletThenTenpayNoticeWithExactShopKeepsSameIdAndDebitsOnlyCard() = runBlocking {
+        wallet()
+        val before = rows().single()
+        val body = "尾号1234快捷支付11.88元，交易备注：财付通-$shop"
+        repeat(2) { notification(body); wallet() }
+        assertEquals(before.id, rows().single().id)
+        assertSingle()
+    }
+
+    @Test fun channelOnlyAndOneBillInSameMinuteCanFillMissingName() = runBlocking {
+        val body = "尾号1234通过微信支付快捷支付11.88元"
+        notification(body)
+        repeat(2) { wallet(); notification(body) }
+        assertSingle()
+        assertEquals(shop, rows().single().merchantRaw)
+    }
+
+    @Test fun onlyChannelWithMultipleSameMinuteBillsWaitsEvenAfterOneScrollsAway() = runBlocking {
+        cardNotice("财付通-微信支付")
+        wallet(shop, "松果超市")
+        wallet(shop)
+        assertEquals(1, rows().size)
+        assertNull(rows().single().wechatBillKey)
+        assertEquals(2, dao.reviews().size)
+        assertEquals(10000L, balance(wx))
+        assertEquals(8812L, balance(card))
+    }
+
+    @Test fun walletFirstChannelOnlyMatchesAllCandidatesBeforeChoosing() = runBlocking {
+        wallet(shop, "松果超市")
+        cardNotice("微信支付")
+        assertEquals(2, rows().size)
+        assertEquals(1, dao.reviews().size)
+        assertEquals(7624L, balance(wx))
+        assertEquals(10000L, balance(card))
+    }
+
+    @Test fun tenpayWithoutMerchantOrWechatMarkerDoesNotChooseAWallet() = runBlocking {
+        cardNotice("财付通")
+        repeat(2) { wallet() }
+        val tx = rows().single()
+        assertEquals(card, tx.accountId)
+        assertNull(tx.wechatBillKey)
+        assertEquals(1, dao.reviews().size)
+        assertEquals(10000L, balance(wx))
+        assertEquals(8812L, balance(card))
     }
 }

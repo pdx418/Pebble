@@ -1414,6 +1414,9 @@ object CmbBillWriter {
                 }
                 if (notice) {
                     // 同额通知的合并只确认身份，保留原账单以及已同步的转账、预算和手工分类。
+                    if (AlipayOrderMatcher.verifiedOrder(original)) {
+                        check(dao.addCaptureRole(original.id, CaptureRole.BANK_NOTIFY.bit) == 1)
+                    }
                     dao.resolveReview(hash, original.id)
                     db.rawCaptureEventDao().confirmNotification(review.occurredAt, "notice=$txHash ",
                         original.id, " confirmed=merge")

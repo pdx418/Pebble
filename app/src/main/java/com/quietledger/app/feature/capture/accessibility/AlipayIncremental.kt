@@ -2,6 +2,7 @@ package com.quietledger.app.feature.capture.accessibility
 
 import android.content.SharedPreferences
 import com.quietledger.app.core.database.AppDatabase
+import com.quietledger.app.core.database.BankCardLookup
 import com.quietledger.app.core.engine.payment.AlipayBillPageParser
 import com.quietledger.app.core.engine.payment.AlipayBillPageParser.Row
 import com.quietledger.app.core.engine.payment.AlipayPayment
@@ -30,6 +31,7 @@ internal class AlipayIncremental(
         it.substringBefore('|') to it.substringAfter('|')
     }
     private var checked = false
+    private var cardSnapshot = ""
     private var allowShortcut = false
     private val read = linkedMapOf<String, String>()
     private val confirmed = linkedMapOf<String, String>()
@@ -52,11 +54,20 @@ internal class AlipayIncremental(
         val dao = db.transactionDao()
         if (!checked) {
             checked = true
+            // 仅存启用卡集合的摘要。升级或换卡时，复查此前未能定位付款卡的订单。
+            val active = db.accountDao().getEnabled()
+            cardSnapshot = DedupHash.sha256Hex("cards-v1", *active.filter(BankCardLookup::isEnabledBankCard)
+                .sortedBy { it.id }.map { "${it.id}|${it.bankName}|${it.cardLast4}" }.toTypedArray())
+            val cardsChanged = prefs.getString("cards", null) != cardSnapshot
             // 删账、恢复备份、原单被撤销后不能沿用旧进度。每天至少完整遍历一次列表。
             allowShortcut = !deep && previous.size >= HEAD_COUNT && now - lastAt in 0L..DAY &&
                 priorOrders.values.all { key ->
                     dao.findByAlipayBill(key) != null ||
-                        dao.review(key)?.let { !it.resolved || it.originTxId == 0L } == true
+                        dao.review(key)?.let { item ->
+                            if (item.resolved) item.originTxId == 0L
+                            else !cardsChanged || !item.fundingHint.contains("尾号") ||
+                                AlipayBillReview.choices(item, active).size != 1
+                        } == true
                 }
         }
         val groups = inRange.groupingBy { it.listKey.substringBefore('#') }.eachCount()
@@ -135,7 +146,7 @@ internal class AlipayIncremental(
             editor.remove("head").remove("completeAt").apply()
             return "还有 ${deferred.size} 笔未读到完整详情"
         }
-        editor.putLong("completeAt", if (shortcut) lastAt else now)
+        editor.putLong("completeAt", if (shortcut) lastAt else now).putString("cards", cardSnapshot)
             .putString("head", read.values.take(HEAD_COUNT).joinToString("|")).apply()
         return null
     }

@@ -2,7 +2,6 @@ package com.quietledger.app.feature.capture.accessibility
 
 import android.util.Log
 import com.quietledger.app.core.database.AppDatabase
-import com.quietledger.app.core.engine.cmb.CmbBillPageParser
 import com.quietledger.app.core.engine.payment.AlipayBillPageParser
 import com.quietledger.app.core.engine.wechat.WeChatBillParser
 import com.quietledger.app.core.engine.wechat.WeChatBillRowParser
@@ -197,44 +196,4 @@ class AlipayAccessibilityHandler {
             texts.any { it.trim().trimEnd('.', '…') in setOf("加载中", "加載中", "正在加载", "正在加載") })
     }
 
-}
-
-/**
- * 招商银行只读采集处理器（纯 Kotlin，不依赖 Android Service）：
- * 仅处理招行「收支明细」列表页（[CmbBillPageParser] + [CmbBillWriter]），
- * 首页/转账/理财页一律返回 0。
- */
-class CmbAccessibilityHandler {
-    private var lastSignature: String = ""
-    private val seenBillHashes = mutableSetOf<String>()
-
-    fun onWindowStateChanged() {
-        lastSignature = ""
-        seenBillHashes.clear()
-    }
-
-    suspend fun handleScreen(
-        db: AppDatabase,
-        texts: List<String>,
-        nowMillis: Long,
-        rulesJson: String = LedgerCaptureBridge.rulesJson,
-        zone: ZoneId = LedgerZone.current,
-    ): Int {
-        if (texts.isEmpty()) return 0
-        if (!CmbBillPageParser.looksLikeBillPage(texts)) return 0
-        val sig = texts.joinToString(SIGN)
-        if (sig == lastSignature) return 0
-        lastSignature = sig
-        val page = CmbBillPageParser.parse(texts, nowMillis, zone)
-        val freshRows = page.rows.filter { seenBillHashes.add(it.dedupHash) }
-        if (freshRows.isEmpty()) return 0
-        val out = CmbBillWriter.write(db, freshRows, rulesJson, nowMillis)
-        if (out.inserted > 0) Log.i(TAG, "cmb bill recorded: inserted=${out.inserted} merged=${out.merged}")
-        return out.inserted
-    }
-
-    companion object {
-        private const val TAG = "CmbHandler"
-        private const val SIGN = "\u001F"
-    }
 }
