@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 # Wrapper, sample data and the approved release artwork are reviewed separately.
 PINNED = {
-    "01-home.png": "d02cc182cae8cd2a20829d288f3e734d7377a43272f01c098ce586cc81e7315c",
+    "01-home.png": "712c8a8f253a404f365cf8e6108f4282741ffdcf18d8bf1c03bd4c71ff6e11d4",
     "02-ledger.png": "092e4f4472ca40299e78e59c1630ef4409e1d61af64064640751fdeb36c0423a",
     "03-inbox.png": "bc6efd8dfedb58074d33961141dd35184b923f4e68262c3cc1de774a4181631b",
     "04-statistics.png": "c43c3fc6c11f0f33c2a5bcffe886cb28ba108a144a002ec235e15e114f16d0e5",
@@ -28,8 +28,11 @@ PINNED = {
 }
 
 HISTORICAL_ARTWORK = {
-    "01-home.png": "62cb80617e796abf54e7f264a076ccab199e319268ec3ac470f5cef25de188d4",
-    "02-ledger.png": "c222ca801043280de53cc7432294272bf3c220d46cb1bb053e4c9006cd90b864",
+    "01-home.png": {
+        "62cb80617e796abf54e7f264a076ccab199e319268ec3ac470f5cef25de188d4",
+        "d02cc182cae8cd2a20829d288f3e734d7377a43272f01c098ce586cc81e7315c",
+    },
+    "02-ledger.png": {"c222ca801043280de53cc7432294272bf3c220d46cb1bb053e4c9006cd90b864"},
 }
 
 # These files can occur in pre-1.2 commits only. Their exact old hashes remain mandatory.
@@ -100,7 +103,7 @@ def inspect(path: str, contents: bytes, *, index: bool) -> list[str]:
     if path in PINNED or path in RETIRED:
         digest = hashlib.sha256(contents).hexdigest()
         expected = PINNED.get(path, RETIRED.get(path))
-        if digest != expected and (index or digest != HISTORICAL_ARTWORK.get(path)):
+        if digest != expected and (index or digest not in HISTORICAL_ARTWORK.get(path, ())):
             return ["unreviewed binary, illustration or fixture"]
         if path.endswith((".onnx", ".jar", ".png")):
             return []
