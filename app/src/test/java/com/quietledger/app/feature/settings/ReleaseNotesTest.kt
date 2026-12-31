@@ -43,6 +43,10 @@ class ReleaseNotesTest {
     @Test fun publishedVersionHasDatedNotesAndKeepsHistory() {
         assertEquals("发版前须在 ReleaseNotes.kt 顶部补充本版更新说明",
             installed.versionName.removeSuffix("-debug"), releaseNotes.first().version)
+        val notes = releaseNotes.single { it.version == "1.3.1" }.changes
+        assertEquals(3, notes.size)
+        assertTrue(notes.single { it.text.startsWith("主动同步微信") }.text.endsWith(
+            "如果微信同步无法正常触发，请开启手机的屏幕朗读功能，详情请看 GitHub 上的使用教程。"))
         val versions = releaseNotes.map { it.version }
         assertEquals(versions.distinct(), versions)
         assertEquals((14 downTo 0).map { "1.1." + it }, versions.takeLast(15))
