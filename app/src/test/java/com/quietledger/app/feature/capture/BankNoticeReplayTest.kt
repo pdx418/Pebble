@@ -2,6 +2,8 @@ package com.quietledger.app.feature.capture
 
 import android.app.Notification
 import android.content.Context
+import android.os.UserHandle
+import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
@@ -27,10 +29,13 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -38,6 +43,8 @@ import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowSystemClock
+import java.time.Duration
 import java.time.LocalDateTime
 
 @RunWith(RobolectricTestRunner::class)
@@ -252,34 +259,184 @@ class BankNoticeReplayTest {
         assertEquals(10000L, balance(other))
     }
 
-    @Test fun androidFoldedNotificationCanGrowByAnIdenticalRowWithoutChangingWhen() = runBlocking {
+    private fun withListener(block: suspend LedgerNotificationListener.() -> Unit) = runBlocking {
         val service = Robolectric.buildService(LedgerNotificationListener::class.java)
         val previous = LedgerCaptureBridge.databaseOrNull()
         LedgerCaptureBridge.install(db)
         try {
-            fun send(pkg: String, count: Int) {
-                val style = Notification.InboxStyle()
-                repeat(count) { style.addLine(body) }
-                val note = Notification.Builder(context, "capture").setContentTitle("动账通知")
-                    .setContentText(body).setStyle(style).setWhen(first).build()
-                service.get().onNotificationPosted(StatusBarNotification(pkg, pkg, 123, null, 1000, 0, 0,
-                    note, android.os.Process.myUserHandle(), first + count))
-            }
-            for ((i, pkg) in listOf(PackageWhitelist.CMB, issuer.packageName).withIndex()) {
-                for (count in 1..2) {
-                    send(pkg, count)
-                    withTimeout(5_000L) { while (dao.count() < 2 * i + count) delay(10) }
-                }
-            }
-            assertEquals(4, dao.count())
-            assertEquals(9800L, balance(cmb))
-            assertEquals(9800L, balance(other))
-            assertTrue(dao.reviews().isEmpty())
+            service.get().block()
         } finally {
             service.destroy()
             LedgerCaptureBridge.uninstall(db)
             previous?.let { LedgerCaptureBridge.install(it) }
         }
+    }
+
+    private val miChannel = "mipush|cmb.pb|12345"
+    private val appChannel = "channelId4oppoandroidp"
+
+    private fun push(id: Int, at: Long, channel: String, text: String = body, title: String = "动账通知",
+        tag: String? = null, user: UserHandle = android.os.Process.myUserHandle()): StatusBarNotification {
+        val note = Notification.Builder(context, channel).setContentTitle(title).setContentText(text)
+            .setWhen(at).build()
+        return StatusBarNotification(PackageWhitelist.CMB, PackageWhitelist.CMB, id, tag, 1000, 0, 0, note, user, at)
+    }
+
+    private fun CmbPushReplacement.accept(sbn: StatusBarNotification, elapsed: Long): CmbPushReplacement.Original? {
+        val event = NotificationRouter.routeAll(NotificationPayloadReader.read(sbn)).singleOrNull()
+        return posted(sbn, event, "test-${sbn.id}", elapsed)
+    }
+
+    @Test fun replacementRequiresExactCancellationDifferentSystemIdAndSameUserWithinBothWindows() {
+        val mi = push(1, first, miChannel)
+        val app = push(2, first + 5000L, appChannel)
+        fun attempt(original: StatusBarNotification = mi, removed: StatusBarNotification = original,
+            next: StatusBarNotification = app, elapsed: Long = 5000L): CmbPushReplacement.Original? {
+            val tracker = CmbPushReplacement()
+            tracker.accept(original, 0L)
+            tracker.removed(removed, NotificationListenerService.REASON_APP_CANCEL, elapsed - 250L)
+            return tracker.accept(next, elapsed)
+        }
+        val result = requireNotNull(attempt())
+        assertEquals("test-1", result.digest)
+        assertEquals(first, result.time.occurredAt)
+        assertNull(attempt(removed = push(3, first, miChannel)))
+        assertNull(attempt(removed = push(1, first + 1L, miChannel)))
+        assertNull(attempt(next = push(1, first + 5000L, appChannel, tag = "new-tag")))
+        assertNull(attempt(next = push(2, first + 5000L, appChannel, user = UserHandle.getUserHandleForUid(1_000_123))))
+        assertNull(attempt(next = push(2, first + 5001L, appChannel)))
+        assertNull(attempt(elapsed = 5001L))
+        assertNull(attempt(original = push(1, first, "mipush|cmb.pb|")))
+        for (text in listOf(body.replace("1234", "4321"), body.replace("1.00", "2.00"),
+            body.replace("财付通", "支付宝"), body.replace("19:04", "19:03"), "$body，余额20元")) {
+            assertNull(text, attempt(next = push(2, first + 5000L, appChannel, text)))
+        }
+        for (text in listOf(body.replace("于12月31日19:04", ""), body.replace("在财付通", ""),
+            "$body 花呗还款", "$body\n$body")) {
+            assertNull(text, attempt(original = push(1, first, miChannel, text), next = push(2, first + 5000L, appChannel, text)))
+        }
+    }
+
+    @Test fun replacementConsumesOneCancellationAndRefusesMultipleMiPushCandidates() {
+        val tracker = CmbPushReplacement()
+        val mi = push(1, first, miChannel)
+        tracker.accept(mi, 0L)
+        tracker.removed(mi, NotificationListenerService.REASON_APP_CANCEL, 100L)
+        assertEquals("test-1", tracker.accept(push(2, first + 101, appChannel), 101L)?.digest)
+        assertNull(tracker.accept(push(3, first + 102, appChannel), 102L))
+
+        val second = push(4, first + 200L, miChannel)
+        tracker.accept(mi, 150L)
+        tracker.accept(second, 200L)
+        tracker.removed(second, NotificationListenerService.REASON_APP_CANCEL, 220L)
+        assertNull(tracker.accept(push(5, first + 230, appChannel), 230L))
+    }
+
+    private suspend fun cmbReceipts() = db.rawCaptureEventDao()
+        .recentNotifications(minute, minute + 59_999L, 100L, LedgerCaptureBridge.EVENT_CMB_DEBIT)
+        .sortedBy { it.id }
+
+    private suspend fun LedgerNotificationListener.cmbPair(
+        id: Int, at: Long = first, reason: Int? = NotificationListenerService.REASON_APP_CANCEL,
+        nextChannel: String = appChannel, original: String = body, next: String = original,
+        afterRemoval: Long = 12L,
+    ) {
+        suspend fun send(key: Int, time: Long, channel: String, title: String, text: String): StatusBarNotification {
+            val sbn = push(key, time, channel, text, title)
+            val before = cmbReceipts().size
+            onNotificationPosted(sbn)
+            // 原始事件先插入，处理结果与余额随后在同一事务中提交。等到结果可见再断言。
+            withTimeout(5_000L) {
+                db.invalidationTracker.createFlow("raw_capture_events").map { cmbReceipts() }
+                    .first { events -> events.size > before && events.all { "decision=" in it.rawTextSanitized } }
+            }
+            return sbn
+        }
+        val mi = send(id, at, miChannel, "招商银行", "【银行卡通知】$original")
+        ShadowSystemClock.advanceBy(Duration.ofMillis(1670))
+        if (reason != null) onNotificationRemoved(mi, null, reason)
+        ShadowSystemClock.advanceBy(Duration.ofMillis(afterRemoval))
+        send(id + 1, at + 1670 + afterRemoval, nextChannel, "动账通知", next)
+    }
+
+    @Test fun appCancelledMiPushReissuedOnAnotherChannelKeepsFirstDebitAndBothReceipts() = withListener {
+        cmbPair(101)
+        val tx = rows().single()
+        assertEquals(first, tx.occurredAt)
+        assertEquals(cmb, tx.accountId)
+        assertEquals(9900L, balance(cmb))
+        assertTrue(dao.unresolvedIncludingAutomatic().isEmpty())
+        val audit = cmbReceipts()
+        assertEquals(listOf(tx.id, tx.id), audit.map { it.linkedTransactionId })
+        assertTrue("decision=insert" in audit.first().rawTextSanitized)
+        assertTrue("decision=replay" in audit.last().rawTextSanitized)
+        assertTrue(audit.none { "财付通" in it.rawTextSanitized || miChannel in it.rawTextSanitized })
+    }
+
+    @Test fun userDismissalNoRemovalAndSameChannelDoNotHidePossibleSecondDebits() = withListener {
+        cmbPair(201, reason = NotificationListenerService.REASON_CANCEL)
+        ShadowSystemClock.advanceBy(Duration.ofMillis(8318))
+        cmbPair(203, first + 10_000L, reason = null)
+        ShadowSystemClock.advanceBy(Duration.ofMillis(8318))
+        cmbPair(205, first + 20_000L, nextChannel = miChannel)
+        assertEquals(3, dao.count())
+        assertEquals(9700L, balance(cmb))
+        assertEquals(listOf(first + 1682L, first + 11_682L, first + 21_682L),
+            dao.unresolvedIncludingAutomatic().map { it.occurredAt }.sorted())
+    }
+
+    @Test fun appCancellationCannotMaskANewOrderOnAnotherChannel() = withListener {
+        cmbPair(301, original = "$body，订单号：TEST-A123456", next = "$body，订单号：TEST-B123456")
+        assertEquals(listOf(first, first + 1682L), rows().map { it.occurredAt }.sorted())
+        assertEquals(9800L, balance(cmb))
+        assertTrue(dao.unresolvedIncludingAutomatic().isEmpty())
+    }
+
+    @Test fun staleCancellationAndUnknownChannelKeepBothPossibleDebitsForReview() = withListener {
+        cmbPair(501, afterRemoval = 251L)
+        ShadowSystemClock.advanceBy(Duration.ofMillis(8079))
+        cmbPair(503, first + 10_000L, nextChannel = "different-bank-channel")
+        assertEquals(listOf(first, first + 10_000L), rows().map { it.occurredAt }.sorted())
+        assertEquals(listOf(first + 1921L, first + 11_682L),
+            dao.unresolvedIncludingAutomatic().map { it.occurredAt }.sorted())
+        assertEquals(9800L, balance(cmb))
+    }
+
+    @Test fun twoQuickMiPushDebitsEachReissuedOnceKeepOnlyTheSecondDebitForReview() = withListener {
+        cmbPair(401)
+        ShadowSystemClock.advanceBy(Duration.ofMillis(818))
+        cmbPair(403, first + 2500L)
+        val tx = rows().single()
+        val review = dao.unresolvedIncludingAutomatic().single()
+        assertEquals(first, tx.occurredAt)
+        assertEquals(first + 2500L, review.occurredAt)
+        assertEquals(tx.id, review.originTxId)
+        assertEquals(9900L, balance(cmb))
+        val audit = cmbReceipts()
+        assertEquals(4, audit.size)
+        assertTrue("decision=held " in audit[2].rawTextSanitized)
+        assertTrue(audit.last().rawTextSanitized.substringAfter("decision=").substringBefore(' ').endsWith("replay"))
+    }
+
+    @Test fun androidFoldedNotificationCanGrowByAnIdenticalRowWithoutChangingWhen() = withListener {
+        fun send(pkg: String, count: Int) {
+            val style = Notification.InboxStyle()
+            repeat(count) { style.addLine(body) }
+            val note = Notification.Builder(context, "capture").setContentTitle("动账通知")
+                .setContentText(body).setStyle(style).setWhen(first).build()
+            onNotificationPosted(StatusBarNotification(pkg, pkg, 123, null, 1000, 0, 0,
+                note, android.os.Process.myUserHandle(), first + count))
+        }
+        for ((i, pkg) in listOf(PackageWhitelist.CMB, issuer.packageName).withIndex()) {
+            for (count in 1..2) {
+                send(pkg, count)
+                withTimeout(5_000L) { while (dao.count() < 2 * i + count) delay(10) }
+            }
+        }
+        assertEquals(4, dao.count())
+        assertEquals(9800L, balance(cmb))
+        assertEquals(9800L, balance(other))
+        assertTrue(dao.reviews().isEmpty())
     }
 
     @Test fun androidBankReaderAndAssemblerKeepBothRowsButNotTheSummary() {

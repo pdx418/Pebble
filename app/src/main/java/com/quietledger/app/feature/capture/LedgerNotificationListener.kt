@@ -31,6 +31,7 @@ class LedgerNotificationListener : NotificationListenerService() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val banks = BankNotificationCapture()
+    private val cmbReplacement = CmbPushReplacement()
 
     override fun dump(fd: java.io.FileDescriptor, writer: java.io.PrintWriter, args: Array<out String>?) {
         if (!com.quietledger.app.feature.capture.accessibility.SyncTrace.dump(args, writer)) {
@@ -61,6 +62,7 @@ class LedgerNotificationListener : NotificationListenerService() {
     }
 
     override fun onListenerDisconnected() {
+        cmbReplacement.clear()
         super.onListenerDisconnected()
         CaptureHealthNotifier.setListenerConnected(false)
         CaptureHealthNotifier.checkOnColdStart(this)
@@ -119,11 +121,15 @@ class LedgerNotificationListener : NotificationListenerService() {
         val payload = runCatching {
             if (cmb) NotificationPayloadReader.readBank(sbn) { activeAll }
             else NotificationPayloadReader.read(sbn, unseenSiblings)
-        }.getOrNull() ?: return
+        }.getOrNull() ?: run {
+            if (cmb) cmbReplacement.clear()
+            return
+        }
         // combinedText 会把两条相同明细压成一条。缓存和系统身份都必须保留折叠行次数。
         val identityText = if (cmb && payload.textLines.size > 1)
             payload.textLines.joinToString("\u001f", prefix = payload.title + "\u001f") else payload.combinedText
         if (!recentCache.markIfNew(packageName, sbnKey, sbnWhen, identityText, nowElapsed)) {
+            if (cmb) cmbReplacement.clear()
             return
         }
         unseenSiblings.forEach { other ->
@@ -142,12 +148,15 @@ class LedgerNotificationListener : NotificationListenerService() {
         } else NotificationRouter.routeAll(payload)
         // 支付裁决只在主线程算这一次，落库分支直接消费结果（不重复跑正则/关键词闸门）。
         val payments = PaymentCaptureCoordinator.decide(payload)
+        val identityTime = sbnWhen.takeIf { it > 0 } ?: payload.postTime
+        val cmbDigest = if (cmb && sbnKey.isNotBlank())
+            NotificationIdentityCache.digestOf(packageName, sbnKey, identityTime, identityText) else null
+        val original = if (cmb) cmbReplacement.posted(sbn, events.singleOrNull(), cmbDigest, nowElapsed) else null
         if (events.isEmpty() && payments.isEmpty()) return
         // 优先使用已缓存在桥接里的规则 JSON，避免高频回调每次重复读 assets。
         val rulesJson = LedgerCaptureBridge.rulesJson.ifBlank { runCatching { rulesJson() }.getOrDefault("") }
         scope.launch {
-            val digest = if (sbnKey.isNotBlank() && (cmb || payments.isNotEmpty())) {
-                val identityTime = sbnWhen.takeIf { it > 0 } ?: payload.postTime
+            val digest = original?.digest ?: cmbDigest ?: if (sbnKey.isNotBlank() && payments.isNotEmpty()) {
                 NotificationIdentityCache.digestOf(packageName, sbnKey, identityTime, identityText)
             } else null
             for ((index, event) in events.withIndex()) {
@@ -161,7 +170,12 @@ class LedgerNotificationListener : NotificationListenerService() {
                 val notice = CmbNotificationGuard.Trace(traceId, digest?.let { "$it/$index" })
                 // 阶段 20 修复：招行扣款此前只落原始事件、`transactions` 恒 0 行，这里补上转换。
                 when (event) {
-                    is NotifyEvent.CmbDebit -> runCatching { bridgeCmb(event, rulesJson, notice) }
+                    is NotifyEvent.CmbDebit -> runCatching {
+                        // 两次投递各留审计。即使补发协程先取得写锁，也按首条身份和时间入账。
+                        val debit = if (original == null) event else event.copy(
+                            occurredAt = original.time.occurredAt, noticeTime = original.time)
+                        bridgeCmb(debit, rulesJson, notice)
+                    }
                         .onFailure {
                             if (it is kotlinx.coroutines.CancellationException) throw it
                             if (it is android.database.SQLException) {
@@ -266,7 +280,16 @@ class LedgerNotificationListener : NotificationListenerService() {
         return rows.filterNot { rows.size > 1 && it.first in previous }.map { it.second }
     }
 
-    override fun onNotificationRemoved(sbn: StatusBarNotification?) {
+    override fun onNotificationRemoved(sbn: StatusBarNotification?, rankingMap: RankingMap?, reason: Int) {
+        removed(sbn, reason)
+    }
+
+    override fun onNotificationRemoved(sbn: StatusBarNotification?) = removed(sbn, 0)
+
+    private fun removed(sbn: StatusBarNotification?, reason: Int) {
+        if (sbn != null && PackageWhitelist.isCmb(sbn.packageName)) {
+            cmbReplacement.removed(sbn, reason, SystemClock.elapsedRealtime())
+        }
         if (sbn != null && BankApp.forPackage(sbn.packageName) != null) {
             scope.launch { banks.removed(sbn.packageName, sbn.key.orEmpty()) }
         }
