@@ -373,6 +373,15 @@ class BankNoticeReplayTest {
         assertTrue(audit.none { "财付通" in it.rawTextSanitized || miChannel in it.rawTextSanitized })
     }
 
+    @Test fun appReissueAfterMinuteBoundaryKeepsTheOriginalSecondAndMillis() = withListener {
+        val postedAt = minute + 59_736L
+        cmbPair(102, at = postedAt)
+        assertEquals(postedAt, rows().single().occurredAt)
+        assertEquals(9900L, balance(cmb))
+        assertTrue(dao.unresolvedIncludingAutomatic().isEmpty())
+        assertEquals(listOf(rows().single().id, rows().single().id), cmbReceipts().map { it.linkedTransactionId })
+    }
+
     @Test fun userDismissalNoRemovalAndSameChannelDoNotHidePossibleSecondDebits() = withListener {
         cmbPair(201, reason = NotificationListenerService.REASON_CANCEL)
         ShadowSystemClock.advanceBy(Duration.ofMillis(8318))
