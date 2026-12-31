@@ -58,6 +58,24 @@ class ReleaseNotesTest {
         }
     }
 
+    @Test fun bankTimingAndDeletedPaymentUpdateExplainsWechatReadingAndKeepsPreviousNotes() {
+        val update = releaseNotes.single { it.version == "1.3.2" }
+        assertEquals("1.3.1", releaseNotes[releaseNotes.indexOf(update) + 1].version)
+        val text = update.changes.joinToString { it.text }
+        listOf("14 家银行", "交易时间", "只扣银行卡", "招行", "校准").forEach {
+            assertTrue(it, text.contains(it))
+        }
+        val wechat = update.changes.single { it.text.startsWith("主动同步微信") }.text
+        assertTrue(wechat.contains("删除后可再次核实"))
+        assertTrue(wechat.contains("最多查看 4 笔"))
+        assertTrue(wechat.endsWith("如果微信同步无法正常触发，请开启手机的屏幕朗读功能，详情请看 GitHub 上的使用教程。"))
+        val description = context.getString(com.quietledger.app.R.string.a11y_bill_description)
+        assertTrue(description.contains("仅在手动同步微信时"))
+        assertTrue(description.contains("本地原单被删除"))
+        assertTrue(description.contains("合计最多 4 笔"))
+        assertTrue(description.contains("不会打开银行应用或发起付款"))
+    }
+
     @Test fun newInstallationAndReinstallOfSameVersionStayQuiet() {
         val fresh = installed.copy(isUpgrade = false)
         assertNull(ReleaseNotesReminder.pending(context, fresh))

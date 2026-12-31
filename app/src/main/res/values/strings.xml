@@ -31,7 +31,7 @@
     <!-- 微信账单页读取入口（兼容入口，类名在 com.google.android.accessibility.selecttospeak 下）。
          名字要让用户在系统无障碍列表里认得出「这是 Pebble 的账单读取」，而不是一串系统类名。 -->
     <string name="a11y_wechat_bill_label">Pebble · 微信与支付宝账单同步</string>
-    <string name="a11y_bill_description">读取微信支付页面和账单列表。仅在手动同步微信时，查看可能与银行通知重复的付款详情，每轮最多 4 笔。手动同步支付宝时读取账单和付款方式。不会打开银行应用或发起付款。可随时关闭。</string>
+    <string name="a11y_bill_description">读取微信支付页面和账单列表。仅在手动同步微信时，查看可能与银行通知重复、或已关联但本地原单被删除的普通付款详情，每轮合计最多 4 笔。手动同步支付宝时读取账单和付款方式。不会打开银行应用或发起付款。可随时关闭。</string>
     <!-- 旧版支付宝标签，当前同步统一由上述账单服务提供。 -->
     <string name="a11y_alipay_bill_label">Pebble · 支付宝账单读取</string>
 </resources>
