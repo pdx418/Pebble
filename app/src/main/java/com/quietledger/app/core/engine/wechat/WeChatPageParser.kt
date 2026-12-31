@@ -39,6 +39,13 @@ object WeChatPageParser {
     private val INLINE = Regex("(?:微信转账|微信红包)\\s*[-—:：]?\\s*([^\\s，,。;；、]+)")
     private val TIME = Regex("(?<![\\d/-])(?:(\\d{4})[/-])?(\\d{1,2})[/-](\\d{1,2})[ T](\\d{1,2}):(\\d{2})(?::(\\d{2}))?")
     private val MONTH_DAY = Regex("(\\d{1,2})月(\\d{1,2})日")
+    private val RECEIVED_LABEL = Regex("""收款[时時][间間]""")
+    private val RECEIVED_AT = Regex(
+        """收款[时時][间間][\s，,：:、]*(?:(\d{4})\s*[年/-]\s*)?(\d{1,2})\s*[月/-]\s*(\d{1,2})""" +
+            """(?:\s*日\s*|[ T]+)(\d{1,2})[:：](\d{2})(?:[:：](\d{2}))?(?![\d:：])""",
+    )
+    private val HOME_TAB = Regex("""(?:^|[\s,，、])(微信|通讯录|发现|我)(?=$|[\s,，、(（])""")
+    private val TRANSFER_PREVIEW = Regex("""[\[【]\s*(?:微信)?转账\s*[\]】]""")
 
     private val PAY_SUCCESS = listOf("支付成功", "付款成功", "已支付", "扣款成功")
     private val RECEIPT = listOf("已收款", "收款成功", "收款到账")
@@ -193,11 +200,6 @@ object WeChatPageParser {
         val simFull = simTrimmed.joinToString(" ")
         if (PAGE_NOISE.any(simFull::contains)) return null
         if (CHAT_CONVERSATION_MARKERS.any(simFull::contains)) return null
-        val explicitTimeMillis = extractExplicitTimeMillis(rawTrimmed, referenceNowMillis)
-        if (explicitTimeMillis != null && explicitTimeMillis < referenceNowMillis - HISTORICAL_CUTOFF_MS) {
-            return null
-        }
-
         // 剥离单节点促销/底栏文案（保留含核心锚点节点），raw 与 sim 保持严格 1 对 1 下标同步
         val keepIndices = simTrimmed.indices.filterNot { idx ->
             val simNode = simTrimmed[idx]
@@ -210,9 +212,26 @@ object WeChatPageParser {
         if (simText.isBlank()) return null
 
         val page = pageOf(simText) ?: return null
+        val kind = kindOf(page, simText, pendingCheckout)
+        val timedReceipt = page == WeChatPageKind.RECEIPT && RECEIVED_LABEL.containsMatchIn(simText)
+        // 会话预览和另一行的金额、红包提示可能同时出现在窗口中。
+        if ((page == WeChatPageKind.RECEIPT || page == WeChatPageKind.RED_PACKET) && isReceiptPreview(simFull)) return null
+        if (page == WeChatPageKind.RECEIPT) {
+            if ("对方已收款" in simText || "對方已收款" in simText) return null
+            // 详情渲染中可能只读到上半页或转账时间。旧版带明确转账人的收款页仍可即时入账。
+            if (!timedReceipt && ("转账时" in simText || "你已收款" in simText ||
+                    (kind == PaymentKind.TRANSFER_IN && "转账人" !in simText))) return null
+        }
+        val explicitTimeMillis = if (timedReceipt) {
+            receiptTimeMillis(simText, referenceNowMillis) ?: return null
+        } else {
+            extractExplicitTimeMillis(rawTrimmed, referenceNowMillis)
+        }
+        if (explicitTimeMillis != null && explicitTimeMillis < referenceNowMillis - HISTORICAL_CUTOFF_MS) return null
         val amountCents = extractAmountCents(simText)
             ?: pendingCheckout?.takeIf { page == WeChatPageKind.PAY_SUCCESS }?.amountCents
             ?: return null
+        if (timedReceipt && hasConflictingAmount(simText, amountCents)) return null
 
         val parsedMethod = extractMethod(simClean)
         val effectiveMethod = parsedMethod.ifBlank {
@@ -223,8 +242,7 @@ object WeChatPageParser {
         val counterparty = extractCounterparty(page, simClean, rawClean, simText, rawText, pendingCheckout)
             ?: return null
 
-        val kind = kindOf(page, simText, pendingCheckout)
-        return WeChatPageEvent(page, kind, amountCents, counterparty, effectiveMethod, occurredAt)
+        return WeChatPageEvent(page, kind, amountCents, counterparty, effectiveMethod, explicitTimeMillis ?: occurredAt)
     }
 
     private fun extractCounterparty(
@@ -343,10 +361,21 @@ object WeChatPageParser {
             ?.groupValues?.get(1)?.let(Money::fromYuan)?.takeIf { it > 0L }
     }
 
+    private fun isReceiptPreview(text: String): Boolean {
+        if (TRANSFER_PREVIEW.containsMatchIn(text)) return true
+        val tabs = HOME_TAB.findAll(text).map { it.groupValues[1] }.toSet()
+        return tabs.size >= 2 && ("通讯录" in tabs || "发现" in tabs)
+    }
+
+    // 同一金额在详情的文字和无障碍描述中可能各出现一次。金额冲突时交给账单同步。
+    private fun hasConflictingAmount(text: String, expected: Long): Boolean =
+        (YUAN.findAll(text) + YUAN_SUFFIX.findAll(text)).any { Money.fromYuan(it.groupValues[1]) != expected }
+
     fun pageOf(text: String): WeChatPageKind? {
         val sim = WeChatTextNormalizer.toSimplified(text)
         return when {
             REFUND.any(sim::contains) -> WeChatPageKind.REFUND
+            "你已收款" in sim && "已存入零钱" in sim -> WeChatPageKind.RECEIPT
             RED_PACKET.any(sim::contains) -> WeChatPageKind.RED_PACKET
             RECEIPT.any(sim::contains) -> WeChatPageKind.RECEIPT
             PAY_SUCCESS.any(sim::contains) -> WeChatPageKind.PAY_SUCCESS
@@ -367,7 +396,7 @@ object WeChatPageParser {
         return when (page) {
             WeChatPageKind.REFUND -> PaymentKind.REFUND
             WeChatPageKind.RED_PACKET -> PaymentKind.RED_PACKET_IN
-            WeChatPageKind.RECEIPT -> if (sim.contains("转账")) PaymentKind.TRANSFER_IN else PaymentKind.RECEIPT_IN
+            WeChatPageKind.RECEIPT -> if ("转账" in sim || "你已收款" in sim) PaymentKind.TRANSFER_IN else PaymentKind.RECEIPT_IN
             WeChatPageKind.PAY_SUCCESS -> when {
                 sim.contains("红包") || pendingCheckout?.isRedPacket == true -> PaymentKind.RED_PACKET_OUT
                 sim.contains("转账") || sim.contains("确认收款") || pendingCheckout?.isTransfer == true -> PaymentKind.TRANSFER_OUT
@@ -376,9 +405,33 @@ object WeChatPageParser {
         }
     }
 
-    /** 页面自带时刻（北京时间），缺时刻退回页面打开时刻——退回冲销与第 3 层指纹都依赖它。 */
-    fun occurredAtOf(texts: List<String>, fallback: Long): Long =
-        extractExplicitTimeMillis(texts, fallback) ?: fallback
+    internal fun hasReceiptTime(texts: List<String>): Boolean = texts.any(RECEIVED_LABEL::containsMatchIn)
+
+    /** 收款详情通常先展示转账时间。只接受紧跟收款标签的值，兼容标签、日期、时分秒分属不同节点。 */
+    private fun receiptTimeMillis(text: String, reference: Long): Long? {
+        val today = LedgerZone.localDateOf(reference)
+        var received: Long? = null
+        for (match in RECEIVED_AT.findAll(text.replace('\u00a0', ' ').replace('\u202f', ' '))) {
+            val (year, month, day, hour, minute, second) = match.destructured
+            val m = month.toInt()
+            val y = year.toIntOrNull() ?: if (m > today.monthValue) today.year - 1 else today.year
+            val at = runCatching {
+                LocalDateTime.of(y, m, day.toInt(), hour.toInt(), minute.toInt(), second.toIntOrNull() ?: 0)
+                    .atZone(PAGE_ZONE).toInstant().toEpochMilli()
+            }.getOrNull() ?: return null
+            if (at <= 0L || at > reference || (received != null && received != at)) return null
+            received = at
+        }
+        return received
+    }
+
+    fun occurredAtOf(texts: List<String>, fallback: Long): Long {
+        if (hasReceiptTime(texts)) {
+            val joined = texts.joinToString(" ")
+            if (pageOf(joined) == WeChatPageKind.RECEIPT) return receiptTimeMillis(joined, fallback) ?: fallback
+        }
+        return extractExplicitTimeMillis(texts, fallback) ?: fallback
+    }
 
     private fun extractExplicitTimeMillis(texts: List<String>, referenceMillis: Long? = null): Long? {
         val m = texts.asSequence().mapNotNull { TIME.find(it) }.firstOrNull()?.groupValues ?: return null

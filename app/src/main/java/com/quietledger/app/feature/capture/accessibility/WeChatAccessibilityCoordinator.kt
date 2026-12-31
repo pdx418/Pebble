@@ -46,6 +46,7 @@ object WeChatAccessibilityCoordinator {
     const val EVENT_BILL_REFUNDED: String = "WECHAT_A11Y_BILL_REFUNDED"
     const val EVENT_EXPIRED_REFUND: String = "WECHAT_EXPIRED_REFUND"
     const val CHECKOUT_TTL_MS: Long = 15_000L
+    private const val RECEIPT_KEY_PREFIX = "wx-receipt-"
 
     @Volatile
     private var pendingCheckout: PendingWeChatCheckout? = null
@@ -127,8 +128,7 @@ object WeChatAccessibilityCoordinator {
         val activePending = currentPendingCheckout(pageAt)
         val joined = texts.joinToString(" ")
         val detectedPage = WeChatPageParser.pageOf(joined)
-        val occurredAt = WeChatPageParser.occurredAtOf(texts, pageAt)
-        val event = WeChatPageParser.parse(texts, occurredAt, activePending, referenceNowMillis = pageAt)
+        val event = WeChatPageParser.parse(texts, pageAt, activePending, referenceNowMillis = pageAt)
         if (event != null) {
             val checkout = activePending?.takeIf { event.page == WeChatPageKind.PAY_SUCCESS &&
                 it.amountCents == event.amountCents }
@@ -138,6 +138,11 @@ object WeChatAccessibilityCoordinator {
             }
             if (WeChatOutgoing.isSocial(event.kind)) {
                 return completePayment(db, event, checkout, pageAt, "success")
+            }
+            if (event.kind == PaymentKind.TRANSFER_IN && WeChatPageParser.hasReceiptTime(texts)) {
+                // 同一详情反复打开时收款时刻不变。账单补全昵称后也能找到原记录。
+                val key = RECEIPT_KEY_PREFIX + DedupHash.txHash(event.occurredAt, event.amountCents, event.title)
+                return writePage(db, event, key)
             }
             if (event.page == WeChatPageKind.PAY_SUCCESS) clearPendingCheckout()
             return writePage(db, event)
@@ -348,8 +353,12 @@ object WeChatAccessibilityCoordinator {
         val dao = db.transactionDao()
         val intent = event.toIntent()
         var heldNotice: SyncReviewEntity? = null
-        val prior = if (key == null) {
-            existing(db, account.id, event.type, event.amountCents, event.title, event.occurredAt, LAYER_MERGE_WINDOW_MS)
+        val prior = if (key == null || event.kind == PaymentKind.TRANSFER_IN) {
+            if (key != null) {
+                dao.findByDedupHash(key)?.let { return WeChatA11yResult(it.id, reason = "本次收款已入账") }
+            }
+            existing(db, account.id, event.type, event.amountCents, event.title, event.occurredAt,
+                LAYER_MERGE_WINDOW_MS, timedReceipt = key != null)
         } else {
             val at = event.occurredAt
             val evidence = WeChatOutgoing.evidence(db, account.id, event.amountCents, at)
@@ -390,6 +399,7 @@ object WeChatAccessibilityCoordinator {
                 }
                 val incomingTitle = event.title.trim()
                 val shouldUpgradeMerchant = incomingTitle.isNotEmpty() &&
+                    !(event.kind == PaymentKind.TRANSFER_IN && incomingTitle == "微信转账") &&
                     !WeChatOutgoing.inferredPacketName(incomingTitle) &&
                     !isPlaceholderMerchant(incomingTitle) &&
                     hit.type != TxType.TRANSFER &&
@@ -824,12 +834,14 @@ object WeChatAccessibilityCoordinator {
         title: String,
         at: Long,
         windowMs: Long,
-        excludeIds: Set<Long> = emptySet(),
+        timedReceipt: Boolean,
     ): TransactionEntity? {
         val normalized = MerchantNormalizer.normalize(title)
         val candidates = db.transactionDao().findByAmountWithin(amountCents, at - windowMs, at + windowMs)
             .filter {
-                it.id !in excludeIds && !WeChatOutgoing.isPage(it.dedupHash) &&
+                // 已明确读到不同收款时刻的两笔同额转账不能互相吞掉，通知及分钟级账单仍按原窗口核对。
+                !(timedReceipt && it.dedupHash.startsWith(RECEIPT_KEY_PREFIX) && it.occurredAt != at) &&
+                    !WeChatOutgoing.isPage(it.dedupHash) &&
                     it.refundOfTxId == null &&
                     it.reviewStatus != ReviewStatus.IGNORED &&
                     matchesDirectionalWalletTx(it, accountId, type)
@@ -841,6 +853,13 @@ object WeChatAccessibilityCoordinator {
                     { it.id },
                 ),
             )
+        if (timedReceipt && title == "微信转账") {
+            // 旧版收款页用带毫秒的采集时间。账单已补全对方名称时，只在同一秒内认回这笔转入。
+            candidates.firstOrNull {
+                it.type == TxType.INCOME && it.occurredAt / 1_000L == at / 1_000L &&
+                    WeChatBillRowParser.kindOf(it.merchantRaw, isCredit = true) == PaymentKind.TRANSFER_IN
+            }?.let { return it }
+        }
         return candidates.firstOrNull { it.merchantNormalized == normalized || it.merchantRaw == title }
             ?: candidates.firstOrNull { isPlaceholderMerchant(it.merchantRaw) || it.enrichmentState == EnrichmentState.RAW }
     }
