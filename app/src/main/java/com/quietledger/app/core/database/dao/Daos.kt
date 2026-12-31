@@ -217,6 +217,12 @@ interface TransactionDao {
         AND NOT EXISTS (SELECT 1 FROM transactions WHERE id=sync_reviews.origin_tx_id)""")
     suspend fun reopenOrphanedReview(hash: String, accountId: Long): Int
 
+    // 保留已删除的原单 ID，避免把从未核实的候选、用户已忽略的账单当成可恢复的旧关联。
+    @Query("""UPDATE sync_reviews SET resolved=0, funding_hint=:hint
+        WHERE dedup_hash=:hash AND account_id=:wallet AND resolved=1 AND origin_tx_id>0
+        AND NOT EXISTS (SELECT 1 FROM transactions WHERE id=sync_reviews.origin_tx_id)""")
+    suspend fun reopenDeletedWechatPayment(hash: String, wallet: Long, hint: String): Int
+
     @Query("DELETE FROM sync_reviews WHERE resolved = 1 AND occurred_at < :beforeMillis")
     suspend fun purgeResolvedReviews(beforeMillis: Long): Int
 

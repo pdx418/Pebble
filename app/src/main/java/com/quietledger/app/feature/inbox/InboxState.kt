@@ -510,7 +510,7 @@ class InboxViewModel(
                     refundCents = review.amountCents, refundRequiresOrigin = needsOrigin)
             }
             val wallet = WalletNotificationGuard.owns(review.dedupHash)
-            val wechatFunding = review.fundingHint == WeChatCmbMatcher.BILL_REVIEW ||
+            val wechatFunding = WeChatCmbMatcher.isManualBillCheck(review) ||
                 review.fundingHint == WeChatCmbMatcher.CARD_REVIEW
             val bank = BankNotificationLedger.owns(review.dedupHash)
             val notice = bank || wallet || CmbNotificationGuard.isNotice(review)

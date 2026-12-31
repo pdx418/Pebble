@@ -494,6 +494,14 @@ object WeChatAccessibilityCoordinator {
                 matchedOrInsertedIds += it.id
                 return WeChatA11yResult(it.id, reason = "微信账单已核对")
             }
+            if (WeChatCmbMatcher.recheckDeletedBill(db, account.id, row)) {
+                val prior = db.transactionDao().review(WalletNotificationGuard.reviewHash(row.kind, row.dedupHash))
+                return WeChatA11yResult(reason = when {
+                    prior?.originTxId == 0L -> "微信付款已忽略"
+                    row.refunded -> "微信付款已退款"
+                    else -> "微信付款待核对"
+                })
+            }
         }
         val normalized = MerchantNormalizer.normalize(row.title)
         val evidence = if (row.kind.type == TxType.EXPENSE) {

@@ -41,7 +41,7 @@ internal class WeChatDetailReader(private val waitFrame: suspend () -> Unit = { 
                 if (attempted.size >= LIMIT) break
                 if (!active()) return Result(added, Route.LEFT)
                 if (!WeChatCmbMatcher.canInspect(db, row)) continue
-                if (!attempted.add(row.dedupHash)) continue
+                if (row.dedupHash in attempted) continue
                 val trace = SyncTrace("wechat_detail")
                 val result = withContext(Dispatchers.Main.immediate) {
                     open(service, rows, row, at, active)
@@ -93,6 +93,8 @@ internal class WeChatDetailReader(private val waitFrame: suspend () -> Unit = { 
             ?: return texts(current).let { Visit(listRoute(it) ?: otherPage(it)) }
         if (!active()) return Visit(Route.LEFT)
         if (!AccessibilityNodes.clickClickableAncestor(target, maxHops = 3)) return Visit(Route.LIST)
+        // 屏外或暂不可点击的行可以在滚动后重试。仅成功发出的点击占用本轮额度。
+        attempted.add(row.dedupHash)
         var sawDetail = false
         for (i in 1..DETAIL_FRAMES) {
             waitFrame()

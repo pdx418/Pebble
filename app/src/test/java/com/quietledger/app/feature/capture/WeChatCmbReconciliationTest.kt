@@ -41,6 +41,7 @@ import com.quietledger.app.feature.capture.accessibility.WalletSyncCoordinator
 import com.quietledger.app.feature.capture.accessibility.WalletSyncTarget
 import com.quietledger.app.feature.capture.accessibility.WeChatAccessibilityCoordinator
 import com.quietledger.app.feature.capture.accessibility.WeChatDetailReader
+import com.quietledger.app.feature.ledger.ledger.TxRemovalLedger
 import java.time.LocalDateTime
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
@@ -1225,6 +1226,94 @@ class WeChatCmbReconciliationTest {
             controller.destroy()
         }
     }
+
+    @Test fun deletedTenpayPaymentNeedsACompleteDetailBeforeTheActiveReaderRestoresIt() = runBlocking {
+        smallCard("财付通-商贸公司")
+        smallPage()
+        smallSync()
+        assertEquals(0, smallProof())
+        val key = smallBill().dedupHash
+        val before = requireNotNull(dao.findByWechatBill(key))
+        assertTrue(TxRemovalLedger.remove(db, before.id, now) is TxRemovalLedger.Result.RemovedWithBalance)
+        assertEquals(10000L, balance(card))
+
+        val controller = Robolectric.buildService(SelectToSpeakService::class.java).create()
+        try {
+            val service = controller.get()
+            val shadow = shadowOf(service)
+            val labels = listOf("支出￥0.70", smallLabel)
+            var clicks = 0
+            suspend fun scan(fields: List<String>): Int {
+                smallSync()
+                val list = screen(labels) {
+                    clicks++
+                    shadow.setRootInActiveWindow(screen(fields))
+                }
+                shadow.setRootInActiveWindow(list)
+                val reader = WeChatDetailReader {
+                    if (shadow.globalActionsPerformed.size == clicks) shadow.setRootInActiveWindow(list)
+                }
+                val result = reader.check(db, labels, now, service) { true }
+                assertTrue(result.onList)
+                return result.added
+            }
+            assertEquals(0, scan(smallReceipt().dropLast(1)))
+            assertEquals(1, clicks)
+            assertNull(dao.findByWechatBill(key))
+            assertEquals(10000L, balance(card))
+            assertEquals(10000L, balance(wx))
+            assertEquals(1, scan(smallReceipt()))
+            assertEquals(0, scan(smallReceipt()))
+            assertEquals(2, clicks)
+            assertEquals(List(2) { AccessibilityService.GLOBAL_ACTION_BACK }, shadow.globalActionsPerformed)
+            assertEquals(at + 20_000L, requireNotNull(dao.findByWechatBill(key)).occurredAt)
+            assertTrue(dao.unresolvedIncludingAutomatic().isEmpty())
+            checkSmallCardOnly()
+        } finally {
+            controller.destroy()
+        }
+    }
+
+    @Test fun offscreenPaymentCanStillOpenAfterScrollingIntoViewInTheSameSync() = runBlocking {
+        smallCard()
+        smallSync()
+        val controller = Robolectric.buildService(SelectToSpeakService::class.java).create()
+        try {
+            val service = controller.get()
+            val shadow = shadowOf(service)
+            val labels = listOf("支出￥0.70", smallLabel)
+            val outside = screen(labels.take(1))
+            val top = service.resources.displayMetrics.heightPixels + 10
+            shadowOf(outside).addChild(AccessibilityNodeInfo.obtain().apply {
+                packageName = PackageWhitelist.WECHAT
+                text = smallLabel
+                isClickable = true
+                isVisibleToUser = true
+                setBoundsInScreen(Rect(8, top, 208, top + 56))
+            })
+            var clicks = 0
+            val visible = screen(labels) {
+                clicks++
+                shadow.setRootInActiveWindow(screen(smallReceipt()))
+            }
+            val reader = WeChatDetailReader {
+                if (shadow.globalActionsPerformed.isNotEmpty()) shadow.setRootInActiveWindow(visible)
+            }
+            shadow.setRootInActiveWindow(outside)
+            assertTrue(reader.check(db, labels, now, service) { true }.onList)
+            assertTrue(shadow.globalActionsPerformed.isEmpty())
+            assertNull(dao.findByWechatBill(smallBill().dedupHash))
+            shadow.setRootInActiveWindow(visible)
+            repeat(2) { assertTrue(reader.check(db, labels, now, service) { true }.onList) }
+            assertEquals(1, clicks)
+            assertEquals(listOf(AccessibilityService.GLOBAL_ACTION_BACK), shadow.globalActionsPerformed)
+            assertEquals(card, dao.findByWechatBill(smallBill().dedupHash)!!.accountId)
+            checkSmallCardOnly()
+        } finally {
+            controller.destroy()
+        }
+    }
+
     @Test fun detailReaderStopsAfterFourAndDoesNotReuseAnOrder() = visitAmbiguousRows(5)
     @Test fun leavingWechatNeverTriggersBackInAnotherApp() = visitAmbiguousRows(1, leave = true)
     @Test fun cancelledSyncNeverClicksOrBacksOut() = visitAmbiguousRows(1, startCancelled = true)

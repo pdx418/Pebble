@@ -28,8 +28,10 @@ internal object WeChatCmbMatcher {
     const val CALIBRATED = "WECHAT_CALIBRATED"
     const val CARD_REVIEW = "招行微信支付"
     const val BILL_REVIEW = "微信账单待核对"
+    private const val DELETED_PAYMENT = "微信原单已删除，待核对付款方式"
     private const val MINUTE = 60_000L
     private val ordinarySyncKinds = setOf("", "NEW", "MERCHANT")
+    private val noticeToken = Regex("""(?:^| )notice=([0-9a-f]{64})(?: |$)""")
     private val walletRoles = CaptureRole.PAYMENT_PAGE.bit or CaptureRole.PAYMENT_NOTIFY.bit
 
     // 仅有校名的微信消费不代表充值，带有明确充值用途的记录仍按原规则处理。
@@ -56,8 +58,11 @@ internal object WeChatCmbMatcher {
     private fun isCardReview(review: SyncReviewEntity) =
         review.fundingHint == CARD_REVIEW || BankNotificationLedger.isWechatConflict(review)
 
+    fun isManualBillCheck(review: SyncReviewEntity) =
+        review.fundingHint == BILL_REVIEW || review.fundingHint == DELETED_PAYMENT
+
     fun isBillCheck(review: SyncReviewEntity) =
-        review.fundingHint == BILL_REVIEW || review.fundingHint == SyncReviewEntity.AUTO_WECHAT
+        isManualBillCheck(review) || review.fundingHint == SyncReviewEntity.AUTO_WECHAT
 
     private fun isHeldNotice(review: SyncReviewEntity) =
         isCardReview(review) && !review.dedupHash.startsWith("cmbq:")
@@ -182,6 +187,20 @@ internal object WeChatCmbMatcher {
         if (isNotification(original)) BankWalletMatcher.bindChannel(db, original, PayChannel.WECHAT, original.occurredAt)
     }
 
+    /** 在查找同名零钱消费之前处理旧关联，避免把新录入的同额手工账当成已删除的原单。 */
+    suspend fun recheckDeletedBill(db: AppDatabase, wallet: Long, row: WeChatBillRow): Boolean {
+        val dao = db.transactionDao()
+        val prior = dao.review(billToken(row)) ?: return false
+        if (!isBillCheck(prior) || prior.accountId != wallet || prior.isCredit) return false
+        if (!prior.resolved) return prior.fundingHint == DELETED_PAYMENT
+        if (prior.originTxId == 0L) return true
+        if (dao.findById(prior.originTxId) != null) return false
+        if (!row.refunded && prior.amountCents == row.amountCents && prior.occurredAt / MINUTE == row.occurredAt / MINUTE) {
+            dao.reopenDeletedWechatPayment(prior.dedupHash, wallet, DELETED_PAYMENT)
+        }
+        return true
+    }
+
     /** null 表示继续走钱包逻辑，0 表示已暂存核对或用户明确忽略。 */
     suspend fun incomingBill(
         db: AppDatabase, wallet: Long, row: WeChatBillRow, unique: Boolean, singlePayment: Boolean = unique,
@@ -191,7 +210,8 @@ internal object WeChatCmbMatcher {
             .copy(fundingHint = BILL_REVIEW)
         val prior = dao.review(review.dedupHash)
         // 上一屏留下的冲突，不能因滚动或银行补齐商户名就视为已确认。
-        if (prior != null) return if (prior.resolved) prior.originTxId else 0L
+        if (prior != null) return if (prior.resolved && prior.originTxId > 0L &&
+            dao.findById(prior.originTxId) != null) prior.originTxId else 0L
         val matches = bankMatches(db, review)
         if (matches.isEmpty()) return null
         val original = matches.singleOrNull()
@@ -277,6 +297,8 @@ internal object WeChatCmbMatcher {
         if (bill == null) return pendingRows(db, listOf(row)).isNotEmpty()
         if (bill.resolved || !isBillCheck(bill) ||
             db.accountDao().findById(bill.accountId)?.isEnabled != true) return false
+        if (bill.fundingHint == DELETED_PAYMENT) return bill.originTxId > 0L &&
+            dao.findById(bill.originTxId) == null && dao.findByWechatBill(row.dedupHash) == null
         return bankMatches(db, bill, forBill = false).any {
             isNotification(it) && it.categoryId != PaymentIntent.SOCIAL_TRANSFER && canMove(db, it)
         }
@@ -308,19 +330,82 @@ internal object WeChatCmbMatcher {
         return 1
     }
 
+    /** 原单删除时指纹也被释放。仅复用同卡、同原单且有正文时间的唯一通知身份。 */
+    private suspend fun originalBankNotice(
+        db: AppDatabase, review: SyncReviewEntity, card: AccountEntity, start: Long,
+    ): Pair<Long, String>? {
+        val cmb = BankCardLookup.isCmbBankCard(card)
+        val issuer = if (cmb) PackageWhitelist.CMB else BankApp.forName(card.bankName)?.packageName ?: return null
+        val kind = if (cmb) LedgerCaptureBridge.EVENT_CMB_DEBIT else BankNotificationLedger.DEBIT_EVENT
+        val prior = db.rawCaptureEventDao().recentNotifications(start, start + MINUTE - 1, review.amountCents, kind)
+            .singleOrNull {
+                it.linkedTransactionId == review.originTxId && it.packageName == issuer &&
+                    " clock=${card.id}/normal/" in it.rawTextSanitized
+            } ?: return null
+        val token = noticeToken.find(prior.rawTextSanitized)?.groupValues?.get(1) ?: return null
+        return prior.id to token
+    }
+
+    /** 只恢复曾经核准、随后删除的普通付款。以本轮读取的付款方式和付款秒数为准。 */
+    private suspend fun restoreDeletedPayment(
+        db: AppDatabase, review: SyncReviewEntity, row: WeChatBillRow, proof: WeChatPaymentDetail,
+    ): Int {
+        val dao = db.transactionDao()
+        if (review.originTxId <= 0L || dao.findById(review.originTxId) != null || review.isCredit ||
+            review.amountCents != row.amountCents || review.occurredAt / MINUTE != proof.paidAt / MINUTE ||
+            dao.findByWechatBill(row.dedupHash) != null || dao.findByDedupHash(row.dedupHash) != null) return 0
+        val wallet = db.accountDao().findById(review.accountId)?.takeIf {
+            it.isEnabled && it.accountKey == PayChannel.WECHAT.accountKey
+        } ?: return 0
+        val target = if (proof.cardLast4 == null) wallet else resolveCard(db, proof) ?: return 0
+        val start = proof.paidAt / MINUTE * MINUTE
+        val end = start + MINUTE - 1
+        // 只在恢复前检查跨分相邻一秒的同卡消费，保留核对机会，不据此跨分配对。
+        val from = minOf(start, proof.paidAt - 1_000L)
+        val through = maxOf(end, proof.paidAt + 1_999L)
+        val conflict = dao.findByAmountWithin(row.amountCents, from, through).any {
+            val relevant = if (it.occurredAt in start..end) it.accountId == target.id || it.accountId == wallet.id
+                else proof.cardLast4 != null && it.accountId == target.id && it.type == TxType.EXPENSE
+            relevant && it.type != TxType.INCOME && it.wechatBillKey == null &&
+                !CmbNotificationGuard.otherWallet(it, PayChannel.WECHAT) && it.paymentChannel != Channel.OTHER.name
+        }
+        if (conflict || dao.bankReviewsAt(target.id, row.amountCents, false, start, end).any {
+                !it.resolved && (BankNotificationLedger.owns(it.dedupHash) || CmbNotificationGuard.isNotice(it))
+            }) return 0
+        val notice = if (proof.cardLast4 == null) null else originalBankNotice(db, review, target, start)
+        val result = UnifiedLedgerWriter.ingestInTx(db, CaptureSignal(
+            source = CaptureSource.WECHAT_A11Y, packageName = PackageWhitelist.WECHAT, type = TxType.EXPENSE,
+            accountId = target.id, amountCents = row.amountCents, merchantRaw = row.title, itemTitle = row.title,
+            dedupHash = notice?.second ?: row.dedupHash, occurredAt = proof.paidAt, applyBalanceDelta = true,
+            enrichmentState = EnrichmentState.ENRICHED, fixedReviewStatus = ReviewStatus.AUTO_CONFIRMED,
+        )) as? UnifiedLedgerWriter.ItemOutcome.Inserted ?: return 0
+        val channel = if (proof.cardLast4 == null) BALANCE else Channel.WECHAT.name
+        check(dao.linkPayment(result.entity.id, channel, wechatKey = row.dedupHash) == 1)
+        if (notice != null) {
+            check(dao.addCaptureRole(result.entity.id, CaptureRole.BANK_NOTIFY.bit) == 1)
+            db.rawCaptureEventDao().finishNotification(notice.first, result.entity.id, "")
+        }
+        dao.resolveReview(review.dedupHash, result.entity.id)
+        return 1
+    }
+
     /** 返回本次新增的消费笔数。读详情时不持有写锁，回来后在同一事务内重新核对尾号和秒数。 */
     suspend fun confirmDetail(db: AppDatabase, row: WeChatBillRow, proof: WeChatPaymentDetail): Int {
         if (row.kind != PaymentKind.PAYMENT || row.refunded || proof.billKey != row.dedupHash ||
             proof.paidAt / MINUTE != row.occurredAt / MINUTE) return 0
         val token = billToken(row)
         val dao = db.transactionDao()
-        if (proof.cardLast4 == null && dao.review(token)?.let(::isBillCheck) == true) {
+        if (proof.cardLast4 == null && dao.review(token)?.let { isBillCheck(it) && it.fundingHint != DELETED_PAYMENT } == true) {
             return if (WalletNotificationGuard.confirmWechatBalance(db, token, proof.paidAt)) 1 else 0
         }
         var added = 0
         UnifiedLedgerWriter.withIngestLock(db) {
             val review = dao.review(token)?.takeIf { !it.resolved && isBillCheck(it) }
             if (review != null) {
+                if (review.fundingHint == DELETED_PAYMENT) {
+                    added = restoreDeletedPayment(db, review, row, proof)
+                    return@withIngestLock
+                }
                 if (proof.cardLast4 == null) return@withIngestLock
                 val card = resolveCard(db, proof)
                 val matches = bankMatches(db, review).filter {
