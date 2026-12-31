@@ -11,6 +11,7 @@ import com.quietledger.app.core.engine.fusion.CaptureRole
 import com.quietledger.app.core.engine.ledger.TransferRules
 import com.quietledger.app.core.database.entity.SyncReviewEntity
 import com.quietledger.app.core.engine.payment.AlipayFunding.Kind
+import com.quietledger.app.core.engine.payment.PayChannel
 import com.quietledger.app.core.engine.notify.PackageWhitelist
 import com.quietledger.app.core.engine.payment.AlipayBillPageParser
 import com.quietledger.app.core.model.AccountType
@@ -23,6 +24,7 @@ import com.quietledger.app.core.model.TxType
 import com.quietledger.app.feature.capture.AlipayCmbCrossMerger
 import com.quietledger.app.feature.capture.AlipayNoticeMatcher
 import com.quietledger.app.feature.capture.BankWalletMatcher
+import com.quietledger.app.feature.capture.CalibratedWallet
 import com.quietledger.app.feature.capture.CaptureSignal
 import com.quietledger.app.feature.capture.LedgerCaptureBridge
 import com.quietledger.app.feature.capture.UnifiedLedgerWriter
@@ -350,6 +352,9 @@ object AlipayBillWriter {
                     decision("review")
                     continue
                 }
+                val calibrated = if (walletProof && finalType == TxType.EXPENSE && txType == TxType.EXPENSE)
+                    CalibratedWallet.match(db, account.id, PayChannel.ALIPAY, row.amountCents, row.occurredAt, row.merchantRaw)
+                else null
                 val signal = CaptureSignal(
                     source = CaptureSource.ALIPAY_A11Y,
                     packageName = PackageWhitelist.ALIPAY,
@@ -363,7 +368,8 @@ object AlipayBillWriter {
                     occurredAt = row.occurredAt,
                     enrichmentState = EnrichmentState.ENRICHED,
                     fixedCategoryId = if (finalType == TxType.TRANSFER) "social_transfer" else null,
-                    applyBalanceDelta = true,
+                    applyBalanceDelta = calibrated == null,
+                    fixedReviewStatus = if (calibrated == null) null else ReviewStatus.AUTO_CONFIRMED,
                     traceEventKind = EVENT_BILL_SCAN,
                     zeroTraceEventKind = "$EVENT_BILL_SCAN.ZERO",
                     traceSanitizedText = sanitized,
@@ -371,6 +377,7 @@ object AlipayBillWriter {
                 when (val out = ingest(signal)) {
                     is UnifiedLedgerWriter.ItemOutcome.Inserted -> {
                         link(out.entity.id, "insert")
+                        if (calibrated != null) dao.removeReview(calibrated)
                         db.transactionDao().markSync(out.entity.id, "NEW")
                         inserted++
                     }

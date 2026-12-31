@@ -16,6 +16,7 @@ import com.quietledger.app.core.database.entity.RawCaptureEventEntity
 import com.quietledger.app.core.database.entity.TransactionEntity
 import com.quietledger.app.core.database.entity.MerchantBudgetEntity
 import com.quietledger.app.core.database.entity.SyncReviewEntity
+import com.quietledger.app.core.engine.fusion.CaptureRole
 import com.quietledger.app.core.model.AaStatus
 import com.quietledger.app.core.model.AccountType
 import com.quietledger.app.core.model.ClassifyTier
@@ -98,9 +99,14 @@ interface AccountDao {
 
     // 用户用实际零钱重新校准后，后到的银行卡凭据不能再把此前的暂扣加回零钱。
     @Query("""UPDATE transactions SET payment_channel='WECHAT_CALIBRATED'
-        WHERE account_id=:id AND type='EXPENSE' AND payment_channel='' AND wechat_bill_key IS NOT NULL
-        AND cmb_bill_key IS NULL AND review_status!='IGNORED' AND balance_applied=1""")
-    suspend fun markCalibratedWechatBills(id: Long)
+        WHERE account_id=:id AND type='EXPENSE' AND balance_applied=1
+        AND (payment_channel='' OR (payment_channel='WECHAT_BALANCE' AND wechat_bill_key IS NULL AND enrichment_state='RAW'))
+        AND occurred_at<=:updatedAt AND (wechat_bill_key IS NOT NULL OR (merged_roles_mask & :paymentRoles) != 0)
+        AND (merged_roles_mask & :excludedRoles)=0 AND cmb_bill_key IS NULL AND alipay_bill_key IS NULL
+        AND review_status NOT IN ('IGNORED','USER_CONFIRMED') AND category_id!='social_transfer'
+        AND aa_receivable_id IS NULL AND refund_of_tx_id IS NULL AND effective_amount_cents=amount_cents
+        AND id NOT IN (SELECT refund_of_tx_id FROM transactions WHERE refund_of_tx_id IS NOT NULL)""")
+    suspend fun markCalibratedWechatBills(id: Long, updatedAt: Long, paymentRoles: Int, excludedRoles: Int)
 
     // 付款方式还没确定的支付宝通知可能先扣了余额。校准后不能在改记银行卡时再加回。
     @Query("""UPDATE transactions SET payment_channel='ALIPAY_CALIBRATED'
@@ -113,9 +119,10 @@ interface AccountDao {
     @androidx.room.Transaction
     suspend fun updateBalance(id: Long, balanceCents: Long?, updatedAt: Long) {
         when (findById(id)?.accountKey) {
-            "WECHAT_BALANCE" -> markCalibratedWechatBills(id)
-            "ALIPAY_BALANCE" -> markCalibratedAlipayNotices(id, updatedAt,
-                com.quietledger.app.core.engine.fusion.CaptureRole.PAYMENT_NOTIFY.bit)
+            "WECHAT_BALANCE" -> markCalibratedWechatBills(id, updatedAt,
+                CaptureRole.PAYMENT_NOTIFY.bit or CaptureRole.PAYMENT_PAGE.bit,
+                CaptureRole.MANUAL.bit or CaptureRole.BANK_NOTIFY.bit)
+            "ALIPAY_BALANCE" -> markCalibratedAlipayNotices(id, updatedAt, CaptureRole.PAYMENT_NOTIFY.bit)
         }
         setBalanceValue(id, balanceCents, updatedAt)
     }

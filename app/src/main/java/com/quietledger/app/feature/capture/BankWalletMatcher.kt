@@ -134,6 +134,7 @@ internal object BankWalletMatcher {
         accounts.applyBalanceDelta(card, -tx.amountCents, at)
         if (target != null) accounts.applyBalanceDelta(target, tx.amountCents, at)
         val alipay = channel == PayChannel.ALIPAY && target == null && AlipayNoticeMatcher.isWalletNotice(tx)
+        if (alipay && tx.paymentChannel == AlipayCmbCrossMerger.CALIBRATED) CalibratedWallet.remember(db, tx)
         val merchant = when {
             alipay && !AlipayCmbCrossMerger.isPlaceholderMerchant(bankMerchant) &&
                 !AlipayCmbCrossMerger.sameMerchant(tx.merchantRaw, bankMerchant) -> bankMerchant

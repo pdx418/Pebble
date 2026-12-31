@@ -10,6 +10,7 @@ import com.quietledger.app.core.engine.payment.AlipayFunding
 import com.quietledger.app.core.engine.payment.PaymentIntent
 import com.quietledger.app.core.engine.payment.PaymentKind
 import com.quietledger.app.core.model.DedupHash
+import com.quietledger.app.core.model.EnrichmentState
 import com.quietledger.app.core.model.ReviewStatus
 import com.quietledger.app.core.model.TxType
 
@@ -108,6 +109,14 @@ internal object WalletNotificationGuard {
     }
 
     suspend fun resolve(db: AppDatabase, hash: String, mergeId: Long?, rules: String = LedgerCaptureBridge.rulesJson): Boolean =
+        resolve(db, hash, mergeId, rules, verifiedPaidAt = null)
+
+    suspend fun confirmWechatBalance(db: AppDatabase, hash: String, paidAt: Long): Boolean =
+        resolve(db, hash, null, LedgerCaptureBridge.rulesJson, verifiedPaidAt = paidAt)
+
+    private suspend fun resolve(
+        db: AppDatabase, hash: String, mergeId: Long?, rules: String, verifiedPaidAt: Long?,
+    ): Boolean =
         UnifiedLedgerWriter.withIngestLock(db) {
             val dao = db.transactionDao()
             val review = dao.review(hash)?.takeIf { owns(hash) && !it.resolved } ?: return@withIngestLock false
@@ -134,8 +143,30 @@ internal object WalletNotificationGuard {
                     capturedAt = review.occurredAt, packageName = pkg,
                     captureSource = if (isPage(hash) || WeChatCmbMatcher.isBillCheck(review))
                         channel.a11ySource else channel.notifSource)
-                val inserted = SingleSourceLedger.recordInTx(db, intent, rules, dedupHashOverride = token,
-                    confirmedIndependent = true) ?: return@withIngestLock false
+                val marker = if (verifiedPaidAt != null && channel == PayChannel.WECHAT && kind == PaymentKind.PAYMENT &&
+                    WeChatCmbMatcher.isBillCheck(review) && review.originTxId > 0 &&
+                    WeChatCmbMatcher.bankMatches(db, review).singleOrNull()?.id == review.originTxId) {
+                    CalibratedWallet.match(db, account.id, channel, review.amountCents, verifiedPaidAt,
+                        review.merchantRaw, review.originTxId, billKey = token)
+                } else null
+                val inserted = if (marker == null) {
+                    SingleSourceLedger.recordInTx(db, intent, rules, dedupHashOverride = token,
+                        confirmedIndependent = true) ?: return@withIngestLock false
+                } else {
+                    // 已校准的零钱只补流水。删除这条记录时也不能倒加一笔从未重复扣过的余额。
+                    val signal = CaptureSignal(
+                        source = intent.captureSource, packageName = pkg, type = intent.type,
+                        amountCents = intent.amountCents, accountId = account.id, merchantRaw = intent.merchantRaw,
+                        itemTitle = intent.title, dedupHash = token, occurredAt = intent.capturedAt,
+                        enrichmentState = EnrichmentState.ENRICHED, fixedReviewStatus = ReviewStatus.AUTO_CONFIRMED,
+                        applyBalanceDelta = false,
+                    )
+                    val result = UnifiedLedgerWriter.ingestInTx(db, signal, rules) as? UnifiedLedgerWriter.ItemOutcome.Inserted
+                        ?: return@withIngestLock false
+                    BankWalletMatcher.rememberWallet(db, result.entity, intent)
+                    dao.removeReview(marker)
+                    result.entity
+                }
                 if (WeChatCmbMatcher.isBillCheck(review)) {
                     check(dao.linkPayment(inserted.id, WeChatCmbMatcher.BALANCE, wechatKey = token) == 1)
                     BankWalletMatcher.settlePurchase(db, inserted.id)

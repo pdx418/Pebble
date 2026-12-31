@@ -34,6 +34,7 @@ import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -368,6 +369,45 @@ class AlipayBankReconciliationTest {
         assertEquals(id, dao.findById(tx)!!.accountId)
         assertEquals(95_000L, balance(id))
         assertEquals(72_300L, balance(wallet))
+    }
+
+    @Test fun balanceProofAfterCalibrationRestoresExpenseWithoutAnotherDebit() = runBlocking {
+        val bank = card("招商银行")
+        val original = pay(at + 18_000L)
+        accounts.updateBalance(wallet, 72_300L, at + 21_000L)
+        debit("招商银行", at + 32_000L)
+        assertEquals(72_300L, balance(wallet))
+        val bill = order("账户余额")
+        repeat(2) { sync(bill) }
+        assertEquals(2, dao.count())
+        assertEquals(bank, dao.findById(original)!!.accountId)
+        assertEquals(wallet, dao.findByAlipayBill(bill.billKey)!!.accountId)
+        assertEquals(95_000L, balance(bank))
+        assertEquals(72_300L, balance(wallet))
+        val restored = dao.findByAlipayBill(bill.billKey)!!
+        assertFalse(restored.balanceApplied)
+        assertSilent("校准后补记余额消费")
+        val other = order("账户余额", seconds = 18, serial = at + 112)
+        repeat(2) { sync(other) }
+        assertEquals(3, dao.count())
+        assertTrue(dao.findByAlipayBill(other.billKey)!!.balanceApplied)
+        assertEquals(67_300L, balance(wallet))
+    }
+
+    @Test fun unrelatedBalancePurchasesNeverUseAnotherPaymentsCalibration() = runBlocking {
+        val bank = card("中国工商银行")
+        pay(at + 18_000L)
+        accounts.updateBalance(wallet, 72_300L, at + 21_000L)
+        debit("中国工商银行", at + 32_000L)
+        val later = order("账户余额", seconds = 40)
+        val other = order("账户余额", seconds = 18, merchant = "南街水果店")
+        val original = order("账户余额", seconds = 18, serial = at + 1234)
+        assertEquals(2, sync(later, other).inserted)
+        assertEquals(62_300L, balance(wallet))
+        assertEquals(1, sync(original).inserted)
+        assertEquals(62_300L, balance(wallet))
+        assertEquals(95_000L, balance(bank))
+        assertEquals(4, dao.count())
     }
 
     @Test fun simultaneousEventsAndReplayChargeOneCardOnce() = runBlocking {

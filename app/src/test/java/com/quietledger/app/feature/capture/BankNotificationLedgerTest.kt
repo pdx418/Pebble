@@ -999,6 +999,122 @@ class BankNotificationLedgerTest {
         assertTrue(dao.reviews().isEmpty())
     }
 
+    @Test fun delayedTenpayDebitAfterWechatCalibrationNeverCreditsTheWalletAgain() = runBlocking {
+        val wx = wallet(PayChannel.WECHAT)
+        val original = pay(PayChannel.WECHAT, at + 15_000L)
+        assertEquals(8_800L, balance(wx))
+        accounts.updateBalance(wx, 72_300L, at + 120_000L)
+        val notice = "您账户1234于12月27日11:10在财付通快捷支付12.00元"
+        assertEquals(Outcome.MERGED, post(notice, time = at + 472_000L).single())
+        assertEquals(original, rows().single().id)
+        assertEquals(bank, dao.findById(original)!!.accountId)
+        assertEquals(8_800L, balance(bank))
+        assertEquals(72_300L, balance(wx))
+    }
+
+    @Test fun independentWechatProofAfterCalibrationRestoresExpenseWithoutAnotherDebit() = runBlocking {
+        val wx = wallet(PayChannel.WECHAT)
+        val original = pay(PayChannel.WECHAT, at + 15_000L)
+        accounts.updateBalance(wx, 72_300L, at + 120_000L)
+        val notice = "您账户1234于12月27日11:10在财付通快捷支付12.00元"
+        assertEquals(Outcome.MERGED, post(notice, time = at + 472_000L).single())
+        assertEquals(72_300L, balance(wx))
+        val row = wechatRow()
+        sync(row)
+        assertEquals(1, verify(row, "零钱"))
+        sync(row)
+        assertEquals(2, dao.count())
+        assertEquals(bank, dao.findById(original)!!.accountId)
+        val restored = dao.findByWechatBill(row.dedupHash)!!
+        assertEquals(wx, restored.accountId)
+        assertFalse(restored.balanceApplied)
+        assertEquals(ReviewStatus.AUTO_CONFIRMED, restored.reviewStatus)
+        assertEquals(8_800L, balance(bank))
+        assertEquals(72_300L, balance(wx))
+        assertNull(CalibratedWallet.match(db, wx, PayChannel.WECHAT, 1200L, at + 15_000L, row.title, original))
+    }
+
+    @Test fun calibratedWechatListRestoresTheExactBillWithNonzeroPaymentSeconds() = runBlocking {
+        val wx = wallet(PayChannel.WECHAT)
+        val row = wechatRow()
+        sync(row)
+        val original = dao.findByWechatBill(row.dedupHash)!!
+        assertEquals(8_800L, balance(wx))
+        accounts.updateBalance(wx, 72_300L, at + 120_000L)
+        val notice = "您账户1234于12月27日11:10在财付通快捷支付12.00元"
+        assertEquals(Outcome.MERGED, post(notice, time = at + 472_000L).single())
+        assertNull(CalibratedWallet.match(db, wx, PayChannel.WECHAT, 1200L, at + 15_000L, row.title,
+            original.id, billKey = row.dedupHash + "#2"))
+        sync(row)
+        assertEquals(1, verify(row, "零钱", 15))
+        sync(row)
+        assertEquals(2, dao.count())
+        assertEquals(bank, dao.findById(original.id)!!.accountId)
+        assertFalse(dao.findByWechatBill(row.dedupHash)!!.balanceApplied)
+        assertEquals(72_300L, balance(wx))
+        assertEquals(8_800L, balance(bank))
+    }
+
+    @Test fun calibratedWechatPageRejectsWrongTailAndKeepsTheNextPaymentIndependent() = runBlocking {
+        val wx = wallet(PayChannel.WECHAT)
+        val page = wechatRow().toIntent().copy(capturedAt = at + 15_000L)
+        val original = requireNotNull(SingleSourceLedger.recordIntent(db, page))
+        accounts.updateBalance(wx, 72_300L, at + 120_000L)
+        val notice = "您账户1234于12月27日11:10在财付通快捷支付12.00元"
+        assertEquals(Outcome.SKIPPED, post(notice.replace("1234", "4321"), "other", at + 471_000L).single())
+        assertEquals(wx, dao.findById(original.id)!!.accountId)
+        assertEquals(10_000L, balance(bank))
+        assertEquals(Outcome.MERGED, post(notice, time = at + 472_000L).single())
+        assertEquals(72_300L, balance(wx))
+        assertEquals(bank, dao.findById(original.id)!!.accountId)
+        sync(wechatRow())
+        assertEquals(0, verify(wechatRow(), "工行储蓄卡(1234)"))
+        val later = pay(PayChannel.WECHAT, at + 600_000L)
+        assertEquals(71_100L, balance(wx))
+        assertEquals(Outcome.MERGED, post(notice.replace("11:10", "11:20"), "later", at + 610_000L).single())
+        assertEquals(bank, dao.findById(later)!!.accountId)
+        assertEquals(72_300L, balance(wx))
+        assertEquals(7_600L, balance(bank))
+    }
+
+    @Test fun wechatCalibrationSkipsManualIgnoredRefundedAndFuturePayments() = runBlocking {
+        val wx = wallet(PayChannel.WECHAT)
+        val edited = pay(PayChannel.WECHAT, at + 15_000L)
+        dao.updateReviewStatus(edited, ReviewStatus.USER_CONFIRMED)
+        val ignored = pay(PayChannel.WECHAT, at + 195_000L)
+        dao.updateReviewStatus(ignored, ReviewStatus.IGNORED)
+        val refunded = pay(PayChannel.WECHAT, at + 375_000L)
+        dao.updateEffectiveAmount(refunded, 800L)
+        pay(PayChannel.WECHAT, at + 555_000L)
+        val before = rows()
+        assertEquals(4, before.size)
+        accounts.updateBalance(wx, 72_300L, at + 554_999L)
+        assertEquals(before, rows())
+        val notice = "您账户1234于12月27日11:10在财付通快捷支付12.00元"
+        assertEquals(Outcome.HELD, post(notice, time = at + 610_000L).single())
+        assertEquals(before, rows())
+        assertEquals(72_300L, balance(wx))
+        assertEquals(10_000L, balance(bank))
+    }
+
+    @Test fun liveWechatBalanceHintBeforeCalibrationMustNotCreditTheWalletOnLateDebit() = runBlocking {
+        val wx = wallet(PayChannel.WECHAT)
+        val original = pay(PayChannel.WECHAT, at + 15_000L, method = "零钱")
+        assertEquals(8_800L, balance(wx))
+        assertEquals(WeChatCmbMatcher.BALANCE, dao.findById(original)!!.paymentChannel)
+        accounts.updateBalance(wx, 72_300L, at + 120_000L)
+        val notice = "您账户1234于12月27日11:10在财付通快捷支付12.00元"
+        assertEquals(Outcome.MERGED, post(notice, time = at + 472_000L).single())
+        assertEquals(bank, dao.findById(original)!!.accountId)
+        assertEquals(8_800L, balance(bank))
+        assertEquals(72_300L, balance(wx))
+        val row = wechatRow()
+        sync(row)
+        assertEquals(1, verify(row, "零钱"))
+        assertEquals(72_300L, balance(wx))
+        assertEquals(2, dao.count())
+    }
+
     @Test fun calibratedAlipayIsNotCreditedAgainWhenDetailsOrNotificationRevealTheCard() = runBlocking {
         val wallet = wallet(PayChannel.ALIPAY)
         val first = pay(PayChannel.ALIPAY, at + 9000L)

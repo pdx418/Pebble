@@ -315,7 +315,7 @@ internal object WeChatCmbMatcher {
         val token = billToken(row)
         val dao = db.transactionDao()
         if (proof.cardLast4 == null && dao.review(token)?.let(::isBillCheck) == true) {
-            return if (WalletNotificationGuard.resolve(db, token, null)) 1 else 0
+            return if (WalletNotificationGuard.confirmWechatBalance(db, token, proof.paidAt)) 1 else 0
         }
         var added = 0
         UnifiedLedgerWriter.withIngestLock(db) {
@@ -384,7 +384,12 @@ internal object WeChatCmbMatcher {
         if (!canMove(db, tx, manual)) return false
         val accounts = db.accountDao()
         val time = review.occurredAt
-        if (tx.paymentChannel != CALIBRATED) accounts.applyBalanceDelta(tx.accountId, tx.amountCents, time)
+        if (tx.paymentChannel != CALIBRATED) {
+            accounts.applyBalanceDelta(tx.accountId, tx.amountCents, time)
+        } else if (noticeChannel != null && !manual && campus == null) {
+            // 后续详情可能证实是独立的零钱消费，保留校准时已经包含这笔支出的证据。
+            CalibratedWallet.remember(db, tx)
+        }
         accounts.applyBalanceDelta(review.accountId, -tx.amountCents, time)
         if (campus != null) accounts.applyBalanceDelta(campus, tx.amountCents, time)
         // 同分同额只表示可能重复。两家店名不同时，银行卡保留自己的商户，微信订单稍后独立核对。
