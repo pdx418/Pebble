@@ -31,6 +31,10 @@ internal object AccessibilityNodes {
     fun collectLabels(root: AccessibilityNodeInfo?, maxDepth: Int, maxNodes: Int): List<String> =
         collectLabels(root, maxDepth, maxNodes, null)
 
+    /** 仅读取可见详情，折叠同一节点原样重复的朗读描述。不同节点的相同值仍参与冲突检查。 */
+    internal fun wechatDetailLabels(root: AccessibilityNodeInfo): List<String> =
+        collectLabels(root, 40, 2500, null, wechatDetail = true)
+
     private class VisibleBillRows(private val alipay: Boolean = false) {
         fun isRow(label: String) = if (alipay) AlipayBillPageParser.isRowLabel(label) else WeChatBillRowParser.isRowLabel(label)
 
@@ -81,6 +85,8 @@ internal object AccessibilityNodes {
 
     private fun collectLabels(
         root: AccessibilityNodeInfo?, maxDepth: Int, maxNodes: Int, rows: VisibleBillRows?,
+        wechatDetail: Boolean = false,
+        onRow: ((AccessibilityNodeInfo) -> Unit)? = null,
     ): List<String> {
         root ?: return emptyList()
         val out = mutableListOf<String>()
@@ -92,16 +98,39 @@ internal object AccessibilityNodes {
             fun add(label: String) {
                 if (rows != null && rows.isRow(label)) {
                     if (!rows.isNew(node, label, id, parent, depth)) return
+                    onRow?.invoke(node)
                 }
                 out += label
             }
-            safeText(node)?.let(::add)
-            safeDesc(node)?.let(::add)
+            if (!wechatDetail || runCatching { node.isVisibleToUser }.getOrDefault(false)) {
+                val text = safeText(node)
+                text?.let(::add)
+                safeDesc(node)?.takeUnless { wechatDetail && it == text }?.let(::add)
+            }
             val count = safeChildCount(node)
             for (i in 0 until count) visit(safeChild(node, i), depth + 1, id)
         }
         visit(root, 0, 0)
         return out
+    }
+
+    /** 重用列表采集的去镜像规则，只有整个列表顺序未变、目标仍在屏幕内才允许点开。 */
+    internal fun wechatRowNode(
+        root: AccessibilityNodeInfo, expected: List<com.quietledger.app.core.engine.wechat.WeChatBillRow>,
+        index: Int, pageAt: Long, width: Int, height: Int,
+    ): AccessibilityNodeInfo? {
+        val nodes = mutableListOf<AccessibilityNodeInfo>()
+        val labels = collectLabels(root, 40, 2500, VisibleBillRows()) { nodes += it }
+        if (nodes.size != expected.size || !WeChatNavNavigator.isBillPage(labels, pageAt) ||
+            WeChatBillRowParser.parseNodeRows(labels, pageAt).rows != expected) return null
+        val hit = nodes.getOrNull(index) ?: return null
+        val rect = Rect()
+        return hit.takeIf {
+            runCatching {
+                it.getBoundsInScreen(rect)
+                it.isVisibleToUser && !rect.isEmpty && rect.centerX() in 1 until width && rect.centerY() in 1 until height
+            }.getOrDefault(false)
+        }
     }
 
     /** 仅采集当前屏幕可见区域内的节点文本（排除 ViewPager 离屏页签，专供自动导航状态机判断当前页）。 */

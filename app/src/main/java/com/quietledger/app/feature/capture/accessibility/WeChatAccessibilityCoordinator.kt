@@ -242,7 +242,7 @@ object WeChatAccessibilityCoordinator {
 
     /**
      * 已结构化的账单行直接落库与权威对账：
-     * - 先核对招行已证实的微信支付，其余仅匹配微信零钱账户；
+     * - 先核对已关联的银行卡支付，其余按微信账户和银行卡扣款凭据判断；
      * - ±2 分钟内 1 对 1 配对并原地升级商户名 + 重分类；
      * - 严格内部时间区间内清理同分钟多余 RAW 重复通知并回滚余额。
      */
@@ -296,9 +296,8 @@ object WeChatAccessibilityCoordinator {
                 if (row.kind == PaymentKind.REFUND && result.txId > 0L) matchedOrInsertedIds += result.txId
                 if (row.kind == PaymentKind.PAYMENT && result.txId > 0) {
                     val tx = db.transactionDao().findById(result.txId)
-                    if (tx != null && tx.wechatBillKey == null && tx.type == TxType.EXPENSE &&
-                        tx.reviewStatus != ReviewStatus.IGNORED &&
-                        (tx.accountId == wechatAccount(db)?.id || tx.paymentChannel == PayChannel.WECHAT.name)) {
+                    if (tx != null && tx.wechatBillKey == null && tx.accountId == wechatAccount(db)?.id &&
+                        tx.type == TxType.EXPENSE && tx.reviewStatus != ReviewStatus.IGNORED) {
                         check(db.transactionDao().linkPayment(tx.id, tx.paymentChannel, wechatKey = row.dedupHash) == 1)
                     }
                 }
@@ -552,14 +551,19 @@ object WeChatAccessibilityCoordinator {
         }
 
         if (row.kind == PaymentKind.PAYMENT) {
-            val peers = page.filter { other ->
+            val unique = page.none { other ->
                 other !== row && other.kind == row.kind && other.amountCents == row.amountCents &&
-                    other.occurredAt / 60_000L == minute
+                    other.occurredAt / 60_000L == minute && WeChatCmbMatcher.sameShop(row.title, other.title)
             }
-            val unique = peers.none { WeChatCmbMatcher.sameShop(row.title, it.title) }
-            WeChatCmbMatcher.incomingBill(db, account.id, row, unique, peers.isEmpty())?.let { id ->
+            WeChatCmbMatcher.incomingBill(db, account.id, row, unique)?.let { id ->
                 if (id > 0) matchedOrInsertedIds += id
-                return WeChatA11yResult(id, reason = if (id > 0) "银行卡微信支付已关联" else "微信付款待核对")
+                val reason = when {
+                    id > 0 -> "银行卡微信支付已关联"
+                    db.transactionDao().review(WalletNotificationGuard.reviewHash(row.kind, row.dedupHash))?.resolved == true ->
+                        "微信付款已忽略"
+                    else -> "微信付款待核对"
+                }
+                return WeChatA11yResult(id, reason = reason)
             }
         }
 
@@ -660,7 +664,7 @@ object WeChatAccessibilityCoordinator {
             if (tx.mergedRolesMask and CaptureRole.PAYMENT_PAGE.bit != 0 ||
                 tx.categoryId == PaymentIntent.SOCIAL_TRANSFER || WeChatOutgoing.isPage(tx.dedupHash)) continue
             if (tx.enrichmentState != EnrichmentState.RAW) continue
-            if (tx.reviewStatus == ReviewStatus.USER_CONFIRMED) continue
+            if (tx.reviewStatus == ReviewStatus.USER_CONFIRMED || tx.reviewStatus == ReviewStatus.IGNORED) continue
             if (tx.aaReceivableId != null || tx.refundOfTxId != null) continue
             if (tx.dedupHash == com.quietledger.app.core.engine.manual.ManualEntry.dedupHashOf(tx.occurredAt, tx.amountCents, tx.itemTitle)) continue
 

@@ -44,6 +44,14 @@ class WalletSyncCoordinatorTest {
         assertTrue(summary.contains("新增 3 笔"))
     }
 
+    @Test fun leavingWechatCancelsTheRestOfOneTapSync() = runBlocking {
+        val results = WalletSyncCoordinator.syncAllSequential(pauseBetweenStepsMs = 0L) { target ->
+            WalletSyncCoordinator.StepResult(target, true, summary = "已离开", abortedByUserLeave = true)
+        }
+        assertEquals(listOf(WalletSyncTarget.WECHAT), results.map { it.target })
+        assertFalse(WalletSyncCoordinator.isBatchSyncing)
+    }
+
     @Test fun enabledSubsetsAreOrderedAndNoBankStartsAnApp() {
         val bank = AccountEntity(name = "储蓄卡", type = AccountType.BANK_CARD, kind = AccountKind.ASSET,
             accountKey = "BANK_5012", bankName = "平安银行")

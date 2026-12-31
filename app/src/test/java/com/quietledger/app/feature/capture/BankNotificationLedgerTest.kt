@@ -6,6 +6,8 @@ import android.service.notification.StatusBarNotification
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import com.quietledger.app.QuietLedgerApp
+import com.quietledger.app.core.backup.BackupRepository
+import com.quietledger.app.core.backup.RestoreResult
 import com.quietledger.app.core.database.AppDatabase
 import com.quietledger.app.core.database.entity.AccountEntity
 import com.quietledger.app.core.engine.classify.CategoryRulesSource
@@ -21,6 +23,7 @@ import com.quietledger.app.core.engine.payment.PaymentIntent
 import com.quietledger.app.core.engine.payment.PaymentKind
 import com.quietledger.app.core.engine.payment.PaymentRouter
 import com.quietledger.app.core.engine.wechat.WeChatBillRow
+import com.quietledger.app.core.engine.wechat.WeChatPaymentDetail
 import com.quietledger.app.core.model.AccountKind
 import com.quietledger.app.core.model.AccountType
 import com.quietledger.app.core.model.ReviewStatus
@@ -28,6 +31,9 @@ import com.quietledger.app.core.model.TxType
 import com.quietledger.app.feature.capture.BankNotificationLedger.Outcome
 import com.quietledger.app.feature.capture.accessibility.AlipayBillWriter
 import com.quietledger.app.feature.capture.accessibility.WeChatAccessibilityCoordinator
+import java.time.Instant
+import java.time.LocalDateTime
+import java.time.ZoneId
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -38,6 +44,7 @@ import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -45,8 +52,6 @@ import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
-import java.time.LocalDateTime
-import java.time.ZoneId
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
@@ -103,6 +108,230 @@ class BankNotificationLedgerTest {
         channel, PaymentKind.PAYMENT, 1200L, merchant, method, time,
         if (channel == PayChannel.ALIPAY) PackageWhitelist.ALIPAY else PackageWhitelist.WECHAT,
     ), identity)
+
+    private fun wechatRow(minute: Long = at, shop: String = "青竹书店") =
+        WeChatBillRow(shop, PaymentKind.PAYMENT, 1200L, minute)
+
+    private suspend fun sync(vararg rows: WeChatBillRow) =
+        WeChatAccessibilityCoordinator.handleBillRows(db, rows.toList(), at + 86_400_000L)
+
+    private fun proof(row: WeChatBillRow, method: String, second: Int = 15) =
+        WeChatPaymentDetail.parse(listOf(row.title, "-12.00", "目前状态", "支付成功",
+            "支付时间", Instant.ofEpochMilli(row.occurredAt).atZone(zone).toLocalDateTime()
+                .withSecond(second).toString().replace('T', ' '),
+            "支付方式", method, "交易单号", "9000000000000000" + row.dedupHash.hashCode().toUInt()),
+            row, zone)
+
+    private suspend fun verify(row: WeChatBillRow, method: String, second: Int = 15) =
+        WeChatCmbMatcher.confirmDetail(db, row, requireNotNull(proof(row, method, second)) { method })
+
+    @Test fun allBankAppsCheckWeChatCardInBothOrdersAndAfterBillSync() = runBlocking {
+        val wx = wallet(PayChannel.WECHAT)
+        BankApp.entries.forEachIndexed { index, app ->
+            val id = if (app == BankApp.ICBC) bank else card(app.label)
+            repeat(3) { order ->
+                val time = at + (index * 3 + order) * 300_000L
+                val row = wechatRow(time)
+                val text = "尾号1234消费12.00元，商户：测试商贸公司"
+                val label = "${app.label} 顺序$order"
+                if (order == 1) pay(PayChannel.WECHAT, time + 1_000)
+                if (order == 2) sync(row)
+                if (order != 0) {
+                    assertEquals(label, 8800L, balance(wx))
+                    assertTrue(WeChatCmbMatcher.pendingRows(db, listOf(row)).isEmpty())
+                }
+                assertEquals(label, if (order == 0) Outcome.INSERTED else Outcome.MERGED,
+                    post(text, time = time + 59_000, issuer = app).single())
+                if (order == 0) pay(PayChannel.WECHAT, time + 1_000)
+                assertEquals(label, 10_000L, balance(wx))
+                repeat(2) { sync(row) }
+                assertEquals(label, listOf(row), WeChatCmbMatcher.pendingRows(db, listOf(row)))
+                assertEquals(label, 0, verify(row, "${app.label}储蓄卡(1234)"))
+                assertEquals(label, id, dao.findByWechatBill(row.dedupHash)!!.accountId)
+                assertEquals(label, Outcome.REPLAY, post(text, time = time + 59_000, issuer = app).single())
+                sync(row)
+                assertTrue(label, WeChatCmbMatcher.pendingRows(db, listOf(row)).isEmpty())
+                assertEquals(label, 10_000L, balance(wx))
+                assertEquals(label, 10_000L - 1200L * (order + 1), balance(id))
+                assertEquals(label, index * 3 + order + 1, dao.count())
+                assertTrue(label, dao.reviews().isEmpty())
+                assertTrue(label, dao.findByReviewStatus(ReviewStatus.PENDING).isEmpty())
+            }
+        }
+    }
+
+    @Test fun sameTailOnCmbAndTwoOtherBanksRequiresBothBankAndTail() = runBlocking {
+        val cmb = card("招商银行")
+        val ccb = card("建设银行")
+        val row = wechatRow()
+        post(time = at + 15_000L)
+        post(time = at + 25_000L, issuer = BankApp.CCB)
+        CmbCaptureCoordinator.record(db, NotifyEvent.CmbDebit("1234", 1200L, "", at + 15_000L,
+            PackageWhitelist.CMB), LedgerCaptureBridge.rulesJson)
+        sync(row)
+        for (invalid in listOf("中国农业银行信用卡(1234)", "建行储蓄卡(4321)")) {
+            assertEquals(0, verify(row, invalid))
+            assertNull(dao.findByWechatBill(row.dedupHash))
+        }
+        assertEquals(0, verify(row, "中國建設銀行借記卡（尾號1234）"))
+        assertEquals(ccb, dao.findByWechatBill(row.dedupHash)!!.accountId)
+        assertEquals(3, dao.count())
+        for (id in listOf(cmb, bank, ccb)) assertEquals(8800L, balance(id))
+        assertEquals(10_000L, balance(wallet(PayChannel.WECHAT)))
+        assertTrue(dao.reviews().isEmpty())
+    }
+
+    @Test fun twoWechatBillsBeforeBankAreSeparatedByMethodAndReplayIsSafe() = runBlocking {
+        val one = wechatRow()
+        val two = wechatRow(shop = "另一家店")
+        sync(one, two)
+        assertEquals(Outcome.HELD, post("尾号1234消费12.00元", time = at + 45_000).single())
+        assertEquals(listOf(one, two), WeChatCmbMatcher.pendingRows(db, listOf(one, two)))
+        verify(one, "零钱")
+        verify(two, "工行信用卡(1234)")
+        repeat(2) { sync(one, two) }
+        assertEquals(wallet(PayChannel.WECHAT), dao.findByWechatBill(one.dedupHash)!!.accountId)
+        assertEquals(bank, dao.findByWechatBill(two.dedupHash)!!.accountId)
+        assertEquals(8800L, balance(bank))
+        assertEquals(8800L, balance(wallet(PayChannel.WECHAT)))
+        assertEquals(2, dao.count())
+        assertTrue(dao.reviews().isEmpty())
+    }
+
+    @Test fun twoConfirmedWalletBillsDoNotLoseIndependentBankDebit() = runBlocking {
+        val one = wechatRow()
+        val two = wechatRow(shop = "另一家店")
+        sync(one, two)
+        assertEquals(Outcome.HELD, post(time = at + 45_000).single())
+        verify(one, "零钱通")
+        assertEquals(1, verify(two, "微信余额"))
+        repeat(2) { sync(one, two) }
+        assertEquals(Outcome.REPLAY, post(time = at + 45_000).single())
+        assertEquals(8800L, balance(bank))
+        assertEquals(7600L, balance(wallet(PayChannel.WECHAT)))
+        assertEquals(3, dao.count())
+        assertTrue(dao.reviews().isEmpty())
+        assertEquals(BankApp.ICBC.packageName, db.rawCaptureEventDao()
+            .recentNotifications(at, at + 60_000, 1200L, "BANK_DEBIT").single { it.linkedTransactionId != null }.packageName)
+    }
+
+    @Test fun pendingBlankMerchantNotificationBecomesOneVerifiedWechatBill() = runBlocking {
+        val row = wechatRow()
+        post("尾号1234消费12.00元")
+        pay(PayChannel.WECHAT, at + 10_000L)
+        assertEquals(BankWalletMatcher.REVIEW_HINT, dao.reviews().single().fundingHint)
+        sync(row)
+        assertEquals(WeChatCmbMatcher.BILL_REVIEW, dao.reviews().single().fundingHint)
+        assertEquals(0, verify(row, "工商银行（1234）"))
+        pay(PayChannel.WECHAT, at + 10_000L)
+        sync(row)
+        assertEquals(bank, dao.findByWechatBill(row.dedupHash)!!.accountId)
+        assertTrue(dao.findByReviewStatus(ReviewStatus.PENDING).isEmpty())
+        assertEquals(8800L, balance(bank))
+        assertEquals(10_000L, balance(wallet(PayChannel.WECHAT)))
+        assertEquals(1, dao.count())
+        assertTrue(dao.reviews().isEmpty())
+    }
+
+    @Test fun bankBeforeAndAfterWechatCannotCrossMinuteEvenOneSecondApart() = runBlocking {
+        post(time = at + 59_000L)
+        pay(PayChannel.WECHAT, at + 60_000L)
+        val first = wechatRow(at + 60_000L)
+        sync(first)
+        pay(PayChannel.WECHAT, at + 359_000L)
+        assertEquals(Outcome.INSERTED, post(time = at + 360_000L).single())
+        val second = wechatRow(at + 300_000L)
+        sync(second)
+        assertTrue(WeChatCmbMatcher.pendingRows(db, listOf(first, second)).isEmpty())
+        assertEquals(4, dao.count())
+        assertEquals(7600L, balance(wallet(PayChannel.WECHAT)))
+        assertEquals(7600L, balance(bank))
+    }
+
+    @Test fun knownAlipayCardCannotBeClaimedByWeChatInEitherOrder() = runBlocking {
+        val ali = "尾号1234消费12元，商户：支付宝-青竹书店"
+        post(ali)
+        pay(PayChannel.WECHAT, at + 8_000L)
+        sync(wechatRow())
+        val second = wechatRow(at + 300_000L)
+        sync(second)
+        assertEquals(Outcome.INSERTED, post(ali, time = at + 310_000L).single())
+        sync(second)
+        assertTrue(dao.reviews().isEmpty())
+        assertEquals(4, dao.count())
+        assertEquals(7600L, balance(wallet(PayChannel.WECHAT)))
+        assertEquals(7600L, balance(bank))
+    }
+
+    @Test fun aliasAndTraditionalBankNamesDoNotWeakenAccountValidation() = runBlocking {
+        val row = wechatRow()
+        val names = mapOf("中國農業銀行" to BankApp.ABC, "廣發銀行" to BankApp.CGB, "中行" to BankApp.BOC,
+            "上海浦東發展銀行" to BankApp.SPDB, "興業銀行" to BankApp.CIB, "郵儲銀行" to BankApp.PSBC)
+        for ((issuer, expected) in names)
+            assertEquals(expected.label, proof(row, "${issuer}借記卡（****1234）")?.bankName)
+        for (invalid in listOf("银行卡(1234)", "其他银行储蓄卡(1234)", "工商银行(123)", "工行(1234)+零钱",
+            "工行(1234)建行(1234)", "尾号1234", "零钱不足", "信用卡(1234)")) assertNull(invalid, proof(row, invalid))
+        post()
+        sync(row)
+        val duplicate = card("工行")
+        verify(row, "工商银行储蓄卡(1234)")
+        assertNull(dao.findByWechatBill(row.dedupHash))
+        accounts.setEnabled(duplicate, false)
+        accounts.setEnabled(bank, false)
+        verify(row, "工行信用卡(1234)")
+        assertNull(dao.findByWechatBill(row.dedupHash))
+        assertEquals(listOf(row), WeChatCmbMatcher.pendingRows(db, listOf(row)))
+        assertEquals(10000L, balance(wallet(PayChannel.WECHAT)))
+    }
+
+    @Test fun confirmedPaymentRefundOnlyCreditsItsOwnBank() = runBlocking {
+        val row = wechatRow()
+        post()
+        sync(row)
+        verify(row, "工商银行储蓄卡（1234）")
+        val refund = WeChatBillRow("青竹书店-退款", PaymentKind.REFUND, 300L, at + 300_000L)
+        repeat(2) { sync(refund, row) }
+        assertEquals(9100L, balance(bank))
+        assertEquals(10000L, balance(wallet(PayChannel.WECHAT)))
+        val paid = dao.findByWechatBill(row.dedupHash)!!
+        assertEquals(900L, paid.effectiveAmountCents)
+        assertEquals(bank, dao.findRefundsOf(paid.id).single().accountId)
+    }
+
+    @Test fun notificationChannelSurvivesBackupWithoutDiagnosticEvents() = runBlocking {
+        post("尾号1234消费12.00元")
+        post("尾号1234通过支付宝快捷支付12.00元", time = at + 300_000L)
+        db.rawCaptureEventDao().purgeOlderThan(at + 86400_000L)
+        val backup = BackupRepository(db, ApplicationProvider.getApplicationContext<Context>().contentResolver)
+        assertTrue(backup.restoreText(backup.exportText()) is RestoreResult.Restored)
+        val cardPayment = wechatRow()
+        val changePayment = wechatRow(at + 300_000L)
+        val page = listOf(cardPayment, changePayment)
+        sync(cardPayment, changePayment)
+        assertEquals(listOf(cardPayment), WeChatCmbMatcher.pendingRows(db, page))
+        assertEquals(0, verify(cardPayment, "工商银行信用卡（1234）"))
+        sync(cardPayment, changePayment)
+        assertTrue(dao.reviews().isEmpty())
+        assertEquals(bank, dao.findByWechatBill(cardPayment.dedupHash)!!.accountId)
+        assertEquals(wallet(PayChannel.WECHAT), dao.findByWechatBill(changePayment.dedupHash)!!.accountId)
+        assertEquals(7600L, balance(bank))
+        assertEquals(8800L, balance(wallet(PayChannel.WECHAT)))
+    }
+
+    @Test fun oldBankReceiptsUseTheirOriginalChannelWhenAvailable() = runBlocking {
+        post("尾号1234消费12元，商户：财付通-青竹书店")
+        post("尾号1234消费12元，商户：支付宝-青竹书店", time = at + 300_000L)
+        for (tx in rows()) dao.linkPayment(tx.id, "")
+        val row = wechatRow()
+        val other = wechatRow(at + 300_000L)
+        sync(row, other)
+        assertEquals(listOf(row), WeChatCmbMatcher.pendingRows(db, listOf(row, other)))
+        assertEquals(0, verify(row, "工行储蓄卡（1234）"))
+        assertEquals(bank, dao.findByWechatBill(row.dedupHash)!!.accountId)
+        assertEquals(wallet(PayChannel.WECHAT), dao.findByWechatBill(other.dedupHash)!!.accountId)
+        assertEquals(8800L, balance(wallet(PayChannel.WECHAT)))
+        assertTrue(dao.reviews().isEmpty())
+    }
 
     @Test fun thirteenBanksSameSuffixIndependentAndReplaySafe() = runBlocking {
         BankApp.entries.forEach { app ->
@@ -291,9 +520,24 @@ class BankNotificationLedgerTest {
             val method = if (channel == PayChannel.WECHAT) "零钱" else "余额"
             pay(channel, time, method)
             post(time = time + 500L)
+            if (channel == PayChannel.WECHAT) {
+                // 实时提示不等于订单详情，核实为零钱后必须与银行卡分开，重扫也只补回一次。
+                assertEquals(10000L, balance(wallet(channel)))
+                val row = wechatRow(time)
+                sync(row)
+                assertEquals(1, verify(row, method))
+                sync(row)
+            }
             time += 200_000L
             post(time = time)
             pay(channel, time + 500L, method)
+            if (channel == PayChannel.WECHAT) {
+                assertEquals(8800L, balance(wallet(channel)))
+                val row = wechatRow(time / 60_000 * 60_000)
+                sync(row)
+                assertEquals(1, verify(row, method))
+                sync(row)
+            }
             assertEquals(7600L, balance(wallet(channel)))
             time += 200_000L
         }
@@ -310,6 +554,11 @@ class BankNotificationLedgerTest {
         assertEquals(8800L, balance(wallet(PayChannel.ALIPAY)))
         post(time = at + 180_000L)
         pay(PayChannel.WECHAT, at + 181_000L, merchant = "月光餐厅")
+        val row = wechatRow(at + 180_000L, "月光餐厅")
+        assertEquals(10000L, balance(wallet(PayChannel.WECHAT)))
+        sync(row)
+        assertEquals(1, verify(row, "零钱"))
+        assertEquals("青竹书店", rows().single { it.accountId == bank && it.occurredAt == at + 180_000L }.merchantRaw)
         assertEquals(8800L, balance(wallet(PayChannel.WECHAT)))
         val notify = NotificationRouter.routeAll(NotificationPayload(PackageWhitelist.CMB, "招商银行",
             "您尾号1234的账户扣款人民币12.00元", postTime = at + 400_000)).single() as NotifyEvent.CmbDebit
@@ -431,6 +680,10 @@ class BankNotificationLedgerTest {
         post("尾号1234消费12元，商户：微信支付-青竹书店", time = at + 24000L)
         val row = WeChatBillRow("青竹书店", PaymentKind.PAYMENT, 1200L, at)
         repeat(2) { WeChatAccessibilityCoordinator.handleBillRows(db, listOf(row), at + 60_000L) }
+        assertEquals(listOf(row), WeChatCmbMatcher.pendingRows(db, listOf(row)))
+        assertEquals(0, verify(row, "中国工商银行储蓄卡（1234）"))
+        sync(row)
+        assertEquals(bank, dao.findByWechatBill(row.dedupHash)!!.accountId)
         assertEquals(1, dao.count())
         assertEquals(8800L, balance(bank))
         assertEquals(10000L, balance(wallet(PayChannel.WECHAT)))
@@ -639,6 +892,8 @@ class BankNotificationLedgerTest {
         val row = WeChatBillRow("青竹书店", PaymentKind.PAYMENT, 1200L, at)
         val next = row.copy(dedupHash = row.dedupHash + "#2")
         repeat(2) { wxBill(row) }
+        assertNull(dao.findByWechatBill(row.dedupHash))
+        assertEquals(0, verify(row, "工行储蓄卡(1234)"))
         val paid = dao.findByWechatBill(row.dedupHash)!!
         assertEquals(bank, paid.accountId)
         assertEquals("青竹书店", paid.merchantRaw)
@@ -658,6 +913,8 @@ class BankNotificationLedgerTest {
         val notice = "尾号1234通过微信支付快捷支付12元"
         assertEquals(Outcome.MERGED, post(notice, time = at + 52_000L).single())
         repeat(2) { wxBill(row) }
+        assertNull(dao.findByWechatBill(row.dedupHash))
+        assertEquals(0, verify(row, "工行储蓄卡(1234)"))
         assertEquals(paid.id, rows().single().id)
         assertEquals(bank, rows().single().accountId)
         assertEquals(8800L, balance(bank))

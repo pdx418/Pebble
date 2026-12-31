@@ -405,7 +405,8 @@ class HomeViewModel(
                         tone = ToastTone.WARNING,
                     )
                 } else {
-                    if (result.started) {
+                    // 微信单次同步由无障碍服务在核对前台后返回，避免回调迟到时第二次抢前台。
+                    if (result.started && result.target != WalletSyncTarget.WECHAT) {
                         WalletSyncCoordinator.bringAppToForeground(appCtx)
                     }
                     syncHintFlow.value = result.summary

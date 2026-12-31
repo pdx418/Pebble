@@ -106,14 +106,16 @@ object CmbCaptureCoordinator {
         val txType = if (campusAccount != null) TxType.TRANSFER else TxType.EXPENSE
         val targetAccountId = campusAccount?.id
 
-        // 招行先按明确的支付渠道匹配。微信回执不能进入支付宝配对或仅凭同额的兜底。
-        if (wechat) {
+        // 未注明渠道的普通扣款也可能是微信支付。已知支付宝、其他渠道和内部转账不参与同分同额暂存。
+        if (wechat || channel == Channel.UNKNOWN && txType == TxType.EXPENSE) {
             val review = SyncReviewEntity(dedupHash, accountId, event.amountCents, event.occurredAt, merchant,
                 false, false, 0L, fundingHint = WeChatCmbMatcher.CARD_REVIEW)
-            WeChatCmbMatcher.incomingCard(db, review, channel, true, targetAccountId)?.let { id ->
+            WeChatCmbMatcher.incomingCard(db, review, channel, true, targetAccountId,
+                notice = txType == TxType.EXPENSE)?.let { id ->
                 return if (id > 0) Outcome(id, deduplicated = true) else Outcome(skippedReason = "微信付款待核对")
             }
-        } else if (channel == Channel.UNKNOWN || channel == Channel.ALIPAY) {
+        }
+        if (channel == Channel.UNKNOWN || channel == Channel.ALIPAY) {
             AlipayCmbCrossMerger.tryMergeCmbIncomingInTx(
                 db = db,
                 cmbAccountId = accountId,

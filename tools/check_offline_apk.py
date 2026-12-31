@@ -56,6 +56,9 @@ def check(apk: Path, aapt2: Path, *, wallet_only: bool = False) -> list[str]:
     if wallet_only:
         if '"cmb.pb"' in manifest:
             problems.append("bank application in manifest queries")
+        packages = re.findall(r'E: package\b[^\n]*\n\s*A: [^\n]*:name\([^)]*\)="([^"]+)"', manifest)
+        if sorted(packages) != ["com.eg.android.AlipayGphone", "com.tencent.mm"]:
+            problems.append("unexpected application visibility outside the two wallets")
         # Resource file paths can be shortened in release APKs. Follow the metadata ID
         # into the compiled resource table, then check every configuration of that XML.
         metadata = re.findall(r':name\([^)]*\)="android\.accessibilityservice"[^\n]*\n'
@@ -72,6 +75,8 @@ def check(apk: Path, aapt2: Path, *, wallet_only: bool = False) -> list[str]:
             problems.append("cannot verify compiled accessibility configuration")
         for path in sorted(paths):
             service = dump("xmltree", str(apk), "--file", path)
+            if ":canTakeScreenshot(" in service:
+                problems.append("accessibility screenshot capability")
             targets = re.findall(r':packageNames\([^)]*\)="([^"]+)"', service)
             if len(targets) != 1 or sorted(targets[0].split(",")) != ["com.eg.android.AlipayGphone", "com.tencent.mm"]:
                 problems.append("accessibility targets must be WeChat and Alipay only")
@@ -90,16 +95,31 @@ def check(apk: Path, aapt2: Path, *, wallet_only: bool = False) -> list[str]:
             b"/CampusEcardCaptchaOcr", b"/CampusAccessibilityService", b"/CampusEcardSyncWorker",
             b"/CampusEcardApiClient", b"/CampusRpaCoordinator", b"webvpn.neu.edu.cn", b"pass.neu.edu.cn",
         )
+        # These structural checks complement the service tests for explicit
+        # initiation, pending rows, the per-run limit and safe navigation.
+        conflict_code = {
+            b"/WeChatDetailReader;", b"/WeChatPaymentDetail;", b"/WeChatCmbMatcher;",
+            b"pendingRows", b"canInspect", b"confirmDetail", b"wechatRowNode", b"isActiveBillSyncFor",
+            b"seenOrders", b"wechat_detail", b"wx-detail",
+        }
+        found = set()
         if wallet_only:
             retired += (
                 b"/CmbAccessibilityPatrol", b"/CmbAccessibilityHandler", b"/CmbNodeDriver",
-                b"/CmbQueryCache", b"/WeChatDetailReader", b"/WeChatPaymentDetail",
+                b"/CmbQueryCache", b"/CmbQueryDriver", b"/CmbAccessibilityService",
+                b"takeScreenshot", b"takeScreenshotOfWindow",
             )
         for name in entries:
             if re.fullmatch(r"classes\d*\.dex", name):
                 code = archive.read(name)
+                if wallet_only:
+                    found.update(marker for marker in conflict_code if marker in code)
                 if any(marker in code for marker in retired):
                     problems.append("retired feature code in " + name)
+        # Published 1.3.0 has neither detail class. A build with either one
+        # must include the components used for conflict-only verification.
+        if found.intersection({b"/WeChatDetailReader;", b"/WeChatPaymentDetail;", b"wechatRowNode"}) and found != conflict_code:
+            problems.append("incomplete WeChat conflict verification components")
     print(f"{package[1]} {package[3]} ({package[2]}), {apk.stat().st_size / 1048576:.2f} MiB, "
           f"{len(permissions)} permissions, {len(problems)} findings")
     return problems

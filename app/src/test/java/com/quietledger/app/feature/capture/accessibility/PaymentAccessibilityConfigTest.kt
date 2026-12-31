@@ -26,12 +26,31 @@ class PaymentAccessibilityConfigTest {
         assertFalse(withoutComments.contains("canTakeScreenshot"))
         val path = "com/quietledger/app/feature/capture/accessibility"
         listOf("com/google/android/accessibility/selecttospeak/SelectToSpeakService.kt",
-            "$path/WalletSyncCoordinator.kt", "$path/AlipayDetailReader.kt").forEach {
+            "$path/WalletSyncCoordinator.kt", "$path/AlipayDetailReader.kt",
+            "$path/WeChatDetailReader.kt", "$path/AccessibilityNodes.kt").forEach {
             val code = mainSource(it)
             assertFalse(it, code.contains("takeScreenshot") || code.contains("engine.ocr") || code.contains("MediaProjection"))
             assertFalse(it, code.contains("PackageWhitelist.CMB") || code.contains("CmbAccessibilityPatrol"))
-            assertFalse(it, code.contains("WeChatDetailReader") || code.contains("wechatRowNode"))
+            if (it.endsWith("AlipayDetailReader.kt") || it.endsWith("WalletSyncCoordinator.kt")) {
+                assertFalse(it, code.contains("WeChatDetailReader") || code.contains("wechatRowNode"))
+            }
         }
+    }
+
+    @Test fun onlyAnActiveWechatPatrolCanOpenPendingRows() {
+        val service = mainSource("com/google/android/accessibility/selecttospeak/SelectToSpeakService.kt")
+        val prepare = service.substringAfter("fun preparePatrol(").substringBefore("private val timeoutRunnable")
+        assertTrue(prepare.contains("if (expectedForegroundPackage == PackageWhitelist.WECHAT) WeChatDetailReader() else null"))
+        val handler = service.substringAfter("fun handleWeChatTexts(").substringBefore("fun handleAlipayTexts(")
+        val check = handler.substringAfter("if (isBillPage && activeBillSync) {")
+        assertTrue(check.contains("details.check("))
+        assertTrue(check.contains("details === wechatDetails && isActiveBillSyncFor(PackageWhitelist.WECHAT)"))
+        val reader = mainSource("com/quietledger/app/feature/capture/accessibility/WeChatDetailReader.kt")
+        assertTrue(reader.contains("WeChatCmbMatcher.pendingRows("))
+        assertTrue(reader.contains("WeChatCmbMatcher.canInspect("))
+        assertTrue(reader.contains("attempted.size >= LIMIT"))
+        assertFalse(reader.contains("dispatchGesture") || reader.contains("startActivity") || reader.contains("windows."))
+        assertFalse(reader.contains("PackageWhitelist.ALIPAY") || reader.contains("getLaunchIntentForPackage"))
     }
 
     @Test fun testPackageNamesNarrowedToTwoCaptureApps() {

@@ -77,6 +77,7 @@ object WalletSyncCoordinator {
                     StepResult(target, started = false, summary = "${target.label}：异常（${err.javaClass.simpleName}）")
                 }
                 results += result
+                if (result.abortedByUserLeave) return results
                 if (pauseBetweenStepsMs > 0L && index < targets.lastIndex) delay(pauseBetweenStepsMs)
             }
         } finally {
@@ -124,29 +125,40 @@ object WalletSyncCoordinator {
     ): StepResult {
         val service = SelectToSpeakService.billCurrent
             ?: return StepResult(WalletSyncTarget.WECHAT, started = false, summary = "微信：未开账单读取无障碍")
-        val launched = launchPackage(context, PackageWhitelist.WECHAT)
-        if (!launched) return StepResult(WalletSyncTarget.WECHAT, started = false, summary = "微信：未安装")
         val effectiveTimeout = if (deepSync) maxOf(timeoutMs, 35_000L) else timeoutMs
         val maxScrolls = if (deepSync) 6 else 2
+        var launched = false
         val patrol = withTimeoutOrNull(effectiveTimeout) {
-            suspendCancellableCoroutine<SelectToSpeakService.PatrolSummary> { cont ->
-                service.preparePatrol(
-                    timeoutMs = effectiveTimeout - 1_000L,
-                    autoNavigatePackage = PackageWhitelist.WECHAT,
-                    expectedForegroundPackage = PackageWhitelist.WECHAT,
-                    maxBillScrolls = maxScrolls,
-                    deepSync = deepSync,
-                    onSummaryDone = { res ->
+            withContext(Dispatchers.Main.immediate) {
+                suspendCancellableCoroutine<SelectToSpeakService.PatrolSummary?> { cont ->
+                    val done: (SelectToSpeakService.PatrolSummary) -> Unit = { res ->
                         if (cont.isActive) cont.resume(res)
-                    },
-                )
+                    }
+                    service.preparePatrol(
+                        timeoutMs = (effectiveTimeout - 1_000L).coerceAtLeast(1L),
+                        autoNavigatePackage = PackageWhitelist.WECHAT,
+                        expectedForegroundPackage = PackageWhitelist.WECHAT,
+                        maxBillScrolls = maxScrolls,
+                        deepSync = deepSync,
+                        onSummaryDone = done,
+                    )
+                    cont.invokeOnCancellation { service.cancelWeChat(done) }
+                    if (!cont.isActive) return@suspendCancellableCoroutine
+                    launched = launchPackage(context, PackageWhitelist.WECHAT)
+                    if (!launched) {
+                        service.cancelWeChat(done)
+                        if (cont.isActive) cont.resume(null)
+                    }
+                }
             }
         }
+        if (!launched) return StepResult(WalletSyncTarget.WECHAT, started = false, summary = "微信：未安装")
         return when {
             patrol == null -> StepResult(
                 target = WalletSyncTarget.WECHAT,
                 started = true,
-                summary = "微信账单：超时未进入账单页",
+                summary = "微信账单：同步超时，已停止",
+                abortedByUserLeave = true,
             )
             patrol.abortedByUserLeave -> StepResult(
                 target = WalletSyncTarget.WECHAT,

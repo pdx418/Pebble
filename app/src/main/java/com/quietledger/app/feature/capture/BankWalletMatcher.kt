@@ -5,6 +5,7 @@ import com.quietledger.app.core.database.BankCardLookup
 import com.quietledger.app.core.database.entity.SyncReviewEntity
 import com.quietledger.app.core.database.entity.TransactionEntity
 import com.quietledger.app.core.engine.classify.MerchantNormalizer
+import com.quietledger.app.core.engine.cmb.CmbQueryParser.Channel
 import com.quietledger.app.core.engine.fusion.CaptureRole
 import com.quietledger.app.core.engine.fusion.role
 import com.quietledger.app.core.engine.notify.BankApp
@@ -27,7 +28,7 @@ internal object BankWalletMatcher {
     private const val WECHAT_BALANCE = "微信零钱"
     private const val WINDOW = TimeWindows.MERGE_WINDOW_MS
 
-    data class Candidate(val tx: TransactionEntity, val confident: Boolean)
+    data class Candidate(val tx: TransactionEntity, val confident: Boolean, val wechatNotice: Boolean = false)
     data class Decision(val original: TransactionEntity?)
 
     suspend fun rememberWallet(db: AppDatabase, tx: TransactionEntity, intent: PaymentIntent) {
@@ -56,7 +57,7 @@ internal object BankWalletMatcher {
         return null
     }
 
-    suspend fun walletCandidates(db: AppDatabase, event: BankMovement): List<Candidate> {
+    suspend fun walletCandidates(db: AppDatabase, event: BankMovement, review: SyncReviewEntity): List<Candidate> {
         if (event.kind != BankMovement.Kind.DEBIT) return emptyList()
         val from = event.occurredAt - WINDOW
         val to = event.occurredAt + WINDOW
@@ -64,29 +65,29 @@ internal object BankWalletMatcher {
             PayChannel.entries.find { it.accountKey == account.accountKey }?.let { account.id to it }
         }.toMap()
         if (wallets.isEmpty()) return emptyList()
-        val wechat = wallets.entries.firstOrNull { it.value == PayChannel.WECHAT }?.key
-        val fixed = wechat?.let { db.transactionDao().bankReviewsAt(it, event.amountCents, false, from, to) }
-            .orEmpty().filter { it.resolved && it.fundingHint == WECHAT_BALANCE }.map { it.originTxId }.toSet()
+        val channel = BankNotificationLedger.channel(event)
+        if (channel == Channel.OTHER) return emptyList()
+        val purchase = BankNotificationLedger.campusTarget(db, event) == null
+        val wechat = if (purchase && channel != Channel.ALIPAY)
+            WeChatCmbMatcher.walletMatches(db, review, notice = true).map {
+                Candidate(it, WeChatCmbMatcher.canMove(db, it), wechatNotice = true)
+            } else emptyList()
+        if (purchase && (channel == Channel.WECHAT || channel == Channel.TENPAY)) return wechat
         val roles = CaptureRole.PAYMENT_NOTIFY.bit or CaptureRole.PAYMENT_PAGE.bit
-        return db.transactionDao().findByAmountWithin(event.amountCents, from, to).mapNotNull { tx ->
+        return wechat + db.transactionDao().findByAmountWithin(event.amountCents, from, to).mapNotNull { tx ->
             val wallet = wallets[tx.accountId] ?: return@mapNotNull null
-            if (tx.type != TxType.EXPENSE || tx.id in fixed || tx.paymentChannel == WeChatCmbMatcher.BALANCE || tx.alipayBillKey != null ||
+            if (wallet == PayChannel.WECHAT && purchase) return@mapNotNull null
+            if (tx.type != TxType.EXPENSE || tx.paymentChannel == WeChatCmbMatcher.BALANCE || tx.alipayBillKey != null ||
                 tx.mergedRolesMask and roles == 0 || tx.mergedRolesMask and CaptureRole.BANK_NOTIFY.bit != 0 ||
                 tx.categoryId == PaymentIntent.SOCIAL_TRANSFER) return@mapNotNull null
-            if (wallet == PayChannel.WECHAT && tx.wechatBillKey != null &&
-                tx.occurredAt / 60_000L != event.occurredAt / 60_000L) return@mapNotNull null
             val match = candidate(tx, event.channel, wallet, event.merchantRaw, event.occurredAt) ?: return@mapNotNull null
-            if (canMove(db, tx)) match else match.copy(confident = false)
+            if (WeChatCmbMatcher.canMove(db, tx)) match else match.copy(confident = false)
         }
     }
 
-    private suspend fun canMove(db: AppDatabase, tx: TransactionEntity) =
-        tx.balanceApplied && tx.aaReceivableId == null && tx.reviewStatus != ReviewStatus.USER_CONFIRMED &&
-            tx.amountCents == tx.effectiveAmountCents && db.transactionDao().findRefundsOf(tx.id).isEmpty()
-
     /** 保留原交易 ID、付款侧指纹及预算。只退回此前实际扣过的钱包余额，银行卡扣一次。 */
     suspend fun moveToCard(db: AppDatabase, tx: TransactionEntity, card: Long, event: BankMovement): PayChannel? {
-        if (!canMove(db, tx)) return null // 人工选择保留原单，也不能改写已确认、AA 或已退款的账单。
+        if (!WeChatCmbMatcher.canMove(db, tx)) return null // 人工选择保留原单，也不能改写已确认、AA 或已退款的账单。
         val dao = db.transactionDao()
         val accounts = db.accountDao()
         val key = accounts.findById(tx.accountId)?.accountKey
@@ -122,12 +123,12 @@ internal object BankWalletMatcher {
 
     /** 确定了一方后，另一钱包的同额消费不能再次领用这张银行回执。 */
     suspend fun bindChannel(db: AppDatabase, tx: TransactionEntity, channel: PayChannel, at: Long) {
-        if (tx.paymentChannel.isBlank() && tx.mergedRolesMask and CaptureRole.BANK_NOTIFY.bit != 0) {
-            check(db.transactionDao().linkPayment(tx.id, channel.name) == 1)
-        }
         val audit = db.rawCaptureEventDao()
-        audit.recentNotifications(at - WINDOW, at + WINDOW, tx.amountCents, BankNotificationLedger.DEBIT_EVENT)
-            .filter { it.linkedTransactionId == tx.id && "channel=- " in it.rawTextSanitized &&
+        val receipts = audit.recentNotifications(at - WINDOW, at + WINDOW, tx.amountCents, BankNotificationLedger.DEBIT_EVENT)
+            .filter { it.linkedTransactionId == tx.id }
+        if (receipts.isNotEmpty() && tx.paymentChannel in setOf("", Channel.UNKNOWN.name))
+            check(db.transactionDao().linkPayment(tx.id, channel.name) == 1)
+        receipts.filter { "channel=- " in it.rawTextSanitized &&
                 PayChannel.entries.none { c -> "channel=${c.name} " in it.rawTextSanitized } }
             .forEach { audit.finishNotification(it.id, tx.id, " channel=${channel.name} ") }
     }
@@ -170,6 +171,8 @@ internal object BankWalletMatcher {
         return db.transactionDao().findByIds(receipts.keys.toList()).mapNotNull { tx ->
             if (tx.accountId !in ids || tx.amountCents != cents || tx.type == TxType.INCOME ||
                 tx.cmbBillKey != null || tx.dedupHash.startsWith("cmbq:") ||
+                (channel == PayChannel.WECHAT && (tx.occurredAt / 60_000L != at / 60_000L ||
+                    tx.paymentChannel == Channel.OTHER.name)) ||
                 CmbNotificationGuard.otherWallet(tx, channel)) return@mapNotNull null
             candidate(tx, receipts[tx.id], channel, merchant, at)
         }
@@ -190,7 +193,8 @@ internal object BankWalletMatcher {
             return (orders + notices).distinctBy { it.tx.id }
         }
         val bank = WeChatCmbMatcher.bankMatches(db, review, forBill = false)
-            .filter { it.paymentChannel == channel.name }.map { Candidate(it, true) }
+            .filter { it.paymentChannel == channel.name || review.fundingHint == REVIEW_HINT && review.originTxId == it.id }
+            .map { Candidate(it, true) }
         return (bank + notices).distinctBy { it.tx.id }
     }
 

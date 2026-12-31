@@ -60,6 +60,13 @@ object CrossSourceMerger {
         val incomingTier = incoming.source.tier()
         val candidates = rows.mapNotNull { row ->
             val source = inferSource(accountsById[row.accountId]) ?: return@mapNotNull null
+            // 已带来源的微信与招行记录走专用对账，不再用前后 60 秒跨分钟兜底。旧版无来源记录仍可补商户。
+            if (incoming.source == CaptureSource.CMB_APP_NOTIF && source == CaptureSource.WECHAT_A11Y &&
+                row.mergedRolesMask and (CaptureRole.PAYMENT_PAGE.bit or CaptureRole.PAYMENT_NOTIFY.bit) != 0)
+                return@mapNotNull null
+            if (source == CaptureSource.CMB_APP_NOTIF && row.mergedRolesMask and CaptureRole.BANK_NOTIFY.bit != 0 &&
+                (incoming.source == CaptureSource.WECHAT_A11Y || incoming.source == CaptureSource.WECHAT_NOTIF))
+                return@mapNotNull null
             // 交易查询的候选已按渠道、商户和账单身份核对，不能再退回同额时间配对。
             if (incoming.source.role() != CaptureRole.BANK_NOTIFY &&
                 (row.cmbBillKey != null || row.dedupHash.startsWith("cmbq:") || row.paymentChannel.isNotBlank()))

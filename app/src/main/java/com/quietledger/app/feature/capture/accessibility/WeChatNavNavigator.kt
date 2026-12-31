@@ -3,6 +3,7 @@ package com.quietledger.app.feature.capture.accessibility
 import com.quietledger.app.core.engine.wechat.WeChatBillParser
 import com.quietledger.app.core.engine.wechat.WeChatBillRowParser
 import com.quietledger.app.core.engine.wechat.WeChatTextNormalizer
+import com.quietledger.app.core.engine.wechat.WeChatPageParser
 
 /**
  * 微信自动进入账单页的纯 Kotlin 导航状态机：`我 → 服务/服務 → 钱包/錢包 → 账单/賬單`。
@@ -23,7 +24,7 @@ object WeChatNavNavigator {
     private val SUMMARY_PREFIX_REGEX = Regex("^(?:支出|收入)[¥￥]")
 
     fun isBillPage(texts: List<String>, nowMillis: Long): Boolean {
-        if (WeChatBillParser.hasNonBillMarker(texts)) return false
+        if (WeChatPageParser.hasChatControls(texts) || WeChatBillParser.hasNonBillMarker(texts)) return false
         val rowPage = WeChatBillRowParser.parseNodeRows(texts, nowMillis)
         if (WeChatBillParser.isReportOrStatsPage(texts) && rowPage.rows.isEmpty()) return false
         if (WeChatBillParser.looksLikeBillPage(texts)) return true
@@ -37,7 +38,7 @@ object WeChatNavNavigator {
     }
 
     fun nextTarget(texts: List<String>, nowMillis: Long): Target? {
-        if (texts.isEmpty() || isBillPage(texts, nowMillis)) return null
+        if (texts.isEmpty() || WeChatPageParser.hasChatControls(texts) || isBillPage(texts, nowMillis)) return null
         val simTexts = texts.map { WeChatTextNormalizer.toSimplified(it.trim()) }.filter { it.isNotEmpty() }
         if (simTexts.isEmpty()) return null
 

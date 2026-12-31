@@ -243,6 +243,13 @@ interface TransactionDao {
         AND (:bankKey IS NULL OR cmb_bill_key IS NULL OR cmb_bill_key=:bankKey)""")
     suspend fun linkPayment(id: Long, channel: String, wechatKey: String? = null, bankKey: String? = null): Int
 
+    /** 仅在同一入账事务将微信原单暂归到银行卡通知时调用。保留成功页、通知等独立来源的指纹。 */
+    @Query("""UPDATE transactions SET wechat_bill_key=NULL,
+        dedup_hash=CASE WHEN dedup_hash=:key THEN :bankHash ELSE dedup_hash END
+        WHERE id=:id AND cmb_bill_key IS NULL AND
+        (wechat_bill_key=:key OR (wechat_bill_key IS NULL AND dedup_hash=:key))""")
+    suspend fun deferWechatBill(id: Long, key: String, bankHash: String): Int
+
     @Query("SELECT * FROM transactions WHERE alipay_bill_key = :key")
     suspend fun findByAlipayBill(key: String): TransactionEntity?
 

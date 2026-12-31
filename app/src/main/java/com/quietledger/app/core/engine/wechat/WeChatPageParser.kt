@@ -107,6 +107,11 @@ object WeChatPageParser {
         return COMPOSE_EDIT_MARKERS.any(simJoined::contains)
     }
 
+    internal fun hasChatControls(texts: List<String>) = texts.any { raw ->
+        val label = WeChatTextNormalizer.toSimplified(raw)
+        CHAT_CONVERSATION_MARKERS.any(label::contains)
+    }
+
     /** 返回微信聊天窗特征（如发完红包/秒点完成直接跳回聊天窗，不含编辑页与官方账单卡片）。 */
     fun isReturnedToChatWindow(texts: List<String>): Boolean {
         val rawTrimmed = texts.map(String::trim).filter(String::isNotEmpty)

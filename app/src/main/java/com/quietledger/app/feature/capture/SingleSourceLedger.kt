@@ -11,6 +11,7 @@ import com.quietledger.app.core.engine.ledger.AaRules
 import com.quietledger.app.core.engine.ledger.RefundRules
 import com.quietledger.app.core.engine.payment.CaptureDecision
 import com.quietledger.app.core.engine.payment.PaymentIntent
+import com.quietledger.app.core.engine.payment.PaymentKind
 import com.quietledger.app.core.engine.payment.PayChannel
 import com.quietledger.app.core.engine.payment.AlipayFunding
 import com.quietledger.app.feature.capture.accessibility.AlipayBillReview
@@ -76,6 +77,17 @@ object SingleSourceLedger {
         suspend fun rememberMerged(id: Long) {
             if (notice != null) db.transactionDao().addReview(notice.copy(originTxId = id, resolved = true))
         }
+        // 普通付款成功页和通知都走这里。主动同步有独立的账单指纹，不能把补记的零钱再合回银行卡。
+        if (!confirmedIndependent && dedupHashOverride == null && intent.channel == PayChannel.WECHAT &&
+            intent.kind == PaymentKind.PAYMENT) {
+            // 通知可能恰好在整分送达，不能占掉同商户同金额的列表核对键。
+            val live = WalletNotificationGuard.candidate(account.id, intent, "wx-live:$dedupHash")
+            if (notice != null && db.transactionDao().review(live.dedupHash) != null) return null
+            WeChatCmbMatcher.matchLiveNotice(db, live, intent.captureSource.role(), rulesJson)?.let {
+                if (notice != null) db.transactionDao().addReview(live.copy(originTxId = it, resolved = true))
+                return if (notificationToken != null && it > 0L) db.transactionDao().findById(it) else null
+            }
+        }
         if (notice != null) {
             if (db.transactionDao().review(notice.dedupHash) != null) return null
             WeChatOutgoing.matchLateNotice(db, intent, account.id)?.let {
@@ -95,7 +107,8 @@ object SingleSourceLedger {
             if (refund == null && notice != null) db.transactionDao().addReview(notice.copy(resolved = true))
             return refund
         }
-        if (!confirmedIndependent && !explicitWallet) {
+        // 微信列表已按本分钟和账单指纹独立核对，不能用旧通知窗口再次认领同一银行卡扣款。
+        if (!confirmedIndependent && !explicitWallet && (alipay || dedupHashOverride == null)) {
             BankWalletMatcher.incomingWallet(db, intent, account.id, dedupHash, rulesJson)?.let {
                 // 账单页把非空返回值视为新增，合并记录只回传给通知入口。
                 return if (notice != null) it.original else null

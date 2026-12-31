@@ -136,16 +136,19 @@ class Step1CaptureWiringTest {
         )
         assertNotNull(wxTx)
 
-        // 2) 10 秒后招行扣款到达：应命中规则 A，不插第二行、不扣招行余额。
+        // 2) 10 秒后招行扣款到达，仍不插第二行。先把扣款转到招行，后续以微信订单详情核实。
         val cmbOut = CmbCaptureCoordinator.record(db, cmbEvent("您尾号4601的账户扣款人民币28.00元", t0 + 10_000L), rulesJson, t0 + 10_000L)
         assertFalse("跨源合并命中不得记为新插入", cmbOut.inserted)
         assertTrue(cmbOut.deduplicated)
         assertEquals(wxTx!!.id, cmbOut.transactionId)
         assertEquals(1, db.transactionDao().count())
-        assertEquals("招行余额不得被重复扣减", 100_00L, balanceOf("CMB_4601"))
+        assertEquals("招行只扣一次", 72_00L, balanceOf("CMB_4601"))
+        assertEquals("微信先记的扣款必须退回", 50_00L, balanceOf("WECHAT_BALANCE"))
 
         val merged = db.transactionDao().findById(wxTx.id)!!
-        assertEquals(EnrichmentState.CONTEXT_LINKED, merged.enrichmentState)
+        assertEquals(db.accountDao().findByAccountKey("CMB_4601")!!.id, merged.accountId)
+        assertEquals("瑞幸咖啡", merged.merchantRaw)
+        assertEquals(EnrichmentState.ENRICHED, merged.enrichmentState)
     }
 
     @Test
