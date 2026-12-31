@@ -7,7 +7,6 @@ import androidx.compose.foundation.gestures.snapping.rememberSnapFlingBehavior
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -175,10 +174,12 @@ internal fun MergePage(
 
     var focused by remember { mutableStateOf<ImeAction?>(null) }
     val density = LocalDensity.current
-    val imeVisible = WindowInsets.ime.getBottom(density) > 0
-    val editing = focused.takeIf { imeVisible }
-    // 只在软键盘收起时清理原输入框。硬键盘输入和切换焦点不会触发。
+    val ime = WindowInsets.ime
+    val imeVisible by remember(ime, density) { derivedStateOf { ime.getBottom(density) > 0 } }
+    // 点选商家可能先失焦再收起键盘，保持输入布局直到键盘完全退出。
     var imeField by remember { mutableStateOf<ImeAction?>(null) }
+    val editing = if (imeVisible) focused ?: imeField else null
+    // 只在软键盘收起时清理原输入框。硬键盘输入和切换焦点不会触发。
     LaunchedEffect(imeVisible, focused) {
         if (!imeVisible && imeField != null && imeField == focused) closeInput()
         imeField = editing
@@ -187,17 +188,18 @@ internal fun MergePage(
     BoxWithConstraints(modifier.fillMaxSize().imePadding()) {
         val narrow = maxWidth <= 360.dp
         val inset = if (narrow) 11.dp else Dimens.screenPaddingX
-        val compact = maxHeight < 600.dp
-        val short = maxHeight < 450.dp
-        val tiny = maxHeight < 330.dp
+        // 输入期间从第一帧就使用紧凑布局，避免开合动画跨过多个高度阈值。
+        val compact = editing != null || maxHeight < 600.dp
+        val short = editing != null || maxHeight < 450.dp
+        val tiny = maxHeight < 270.dp
         val search = editing == ImeAction.Search
         val naming = editing == ImeAction.Done
         Column(Modifier.fillMaxSize()) {
-            if (editing == null || !compact) {
+            if (editing == null) {
                 Box(Modifier.fillMaxWidth().padding(horizontal = inset).heightIn(min = 52.dp), Alignment.Center) {
                     if (!short) QuietLedgerText("商家归并", token = TypeTokens.netWorth)
                     SmallAction("‹ 返回", Modifier.align(Alignment.CenterStart), compact = true) {
-                        if (editing != null) closeInput() else back()
+                        back()
                     }
                     SmallAction("清空", Modifier.align(Alignment.CenterEnd), compact = true,
                         enabled = chosen.isNotEmpty() || label.isNotEmpty() || query.isNotEmpty(), onClick = ::clear)
@@ -207,7 +209,7 @@ internal fun MergePage(
             Column(if (search) form else form.quietLedgerCard(QuietLedgerTheme.isDark)
                 .padding(horizontal = if (narrow) 10.dp else 14.dp)) {
                 if (!search) {
-                    if (!naming || !compact) {
+                    if (!naming) {
                         Row(Modifier.fillMaxWidth().heightIn(min = 46.dp), verticalAlignment = Alignment.CenterVertically) {
                             QuietLedgerText("归并后的名称", Modifier.weight(1f), TypeTokens.buttonLarge)
                             MergeLink("已归并 ${book.groups.size} 组", arrow = true) { show(MergePanel.Groups) }
@@ -360,19 +362,21 @@ private fun MerchantChoices(rows: List<ShopSummary>, picked: Set<String>, modifi
     val state = rememberLazyListState()
     BoxWithConstraints(modifier) {
         val gap = 7.dp
-        // 以像素分摊余数，一屏恰好装下整数行。键盘开合时保持首行可见。
-        val gapPx = with(density) { gap.roundToPx() }
-        val min = with(density) { (40.dp * fontScale + 10.dp).coerceAtLeast(56.dp).roundToPx() }
-        val space = constraints.maxHeight + gapPx
-        val slots = (space / (min + gapPx)).coerceAtLeast(1)
+        // 行高只跟随字号。按整行裁定列表可用高度，不把键盘每帧腾出的空间分摊给各行。
+        val rowHeight = (40.dp * density.fontScale + 10.dp).coerceAtLeast(62.dp)
+        val viewport = with(density) {
+            val gapPx = gap.roundToPx()
+            val stride = rowHeight.roundToPx() + gapPx
+            val slots = ((constraints.maxHeight + gapPx) / stride).coerceAtLeast(1)
+            (slots * stride - gapPx).toDp()
+        }
         val shape = RoundedCornerShape(15.dp)
         val check = RoundedCornerShape(7.dp)
-        LazyColumn(Modifier.fillMaxSize(), state = state, verticalArrangement = Arrangement.spacedBy(gap),
+        LazyColumn(Modifier.fillMaxWidth().height(viewport), state = state, verticalArrangement = Arrangement.spacedBy(gap),
             flingBehavior = rememberSnapFlingBehavior(state, snapPosition = SnapPosition.Start)) {
-            itemsIndexed(rows, key = { _, it -> it.name.key }) { index, row ->
+            items(rows, key = { it.name.key }) { row ->
                 val active = row.name.key in picked
-                val height = space / slots - gapPx + if (index % slots < space % slots) 1 else 0
-                Row(Modifier.fillMaxWidth().height(with(density) { maxOf(height, min).toDp() }).clip(shape)
+                Row(Modifier.fillMaxWidth().height(rowHeight).clip(shape)
                     .background(c.bgSecondary).background(if (active) c.green.copy(.10f) else Color.Transparent)
                     .border(if (active) 1.5.dp else 1.dp, if (active) c.green else c.separator, shape)
                     .toggleable(active, role = Role.Checkbox) { toggle(row) }

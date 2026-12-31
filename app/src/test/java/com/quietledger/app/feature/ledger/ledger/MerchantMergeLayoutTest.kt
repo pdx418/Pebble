@@ -181,6 +181,60 @@ class MerchantMergeLayoutTest {
         assertEquals("", node("归并后的名称", SemanticsActions.SetText).config[SemanticsProperties.EditableText].text)
     }
 
+    private fun sendIme(pixels: Int) {
+        val type = WindowInsets.Type.ime()
+        root.dispatchApplyWindowInsets(WindowInsets.Builder().setVisible(type, pixels > 0)
+            .setInsets(type, Insets.of(0, 0, 0, pixels)).build())
+        layoutWindow()
+    }
+
+    @Test fun searchKeyboardKeepsRowsStableThroughOpeningAndSystemBack() =
+        verifyKeyboardFrames(search, dismissBySelection = false)
+
+    @Test fun nameKeyboardKeepsRowsStableWhenSelectionClearsFocusBeforeClosing() =
+        verifyKeyboardFrames("归并后的名称", dismissBySelection = true)
+
+    private fun verifyKeyboardFrames(field: String, dismissBySelection: Boolean) = render {
+        val density = root.resources.displayMetrics.density
+        val scroller = frames.nodes(root).firstNotNullOf { it.config.getOrNull(SemanticsActions.ScrollToIndex)?.action }
+        assertTrue(scroller(1))
+        node("朝露超市 · 湖畔")
+        val heights = mutableListOf<Float>()
+        val gaps = mutableListOf<Float>()
+        val tops = mutableListOf<Float>()
+        val anchors = mutableListOf<String>()
+        val bottoms = mutableListOf<Float>()
+        val steps = listOf(0, 20, 90, 160, 230, 250, 300, 330, 300, 245, 160, 80, 20, 0)
+        steps.forEachIndexed { i, dp ->
+            if (i == 1) assertTrue(node(field, SemanticsActions.RequestFocus)
+                .config[SemanticsActions.RequestFocus].action!!.invoke())
+            if (i == 8 && dismissBySelection) click("朝露超市 · 湖畔")
+            sendIme((dp * density).toInt())
+            val nodes = frames.nodes(root)
+            val visible = nodes.filter { it.config.getOrNull(SemanticsProperties.Role) == Role.Checkbox &&
+                !it.boundsInRoot.isEmpty }
+            assertTrue("键盘高度 ${dp}dp 时需要两条完整的商家行", visible.size >= 2)
+            anchors += visible.first().config[SemanticsProperties.Text].first().text
+            val bounds = visible.map { it.boundsInRoot }
+            heights += bounds.map { it.height }
+            gaps += bounds.zipWithNext { current, next -> next.top - current.bottom }
+            if (dp > 0) tops += bounds.first().top
+            bottoms += nodes.single { n -> n.config.getOrNull(SemanticsProperties.Text)?.any {
+                it.text == "请至少选择两个商家" || it.text == "还需选择 1 个商家"
+            } == true }.boundsInRoot.bottom
+        }
+        assertEquals("开合过程不能反复缩放商家行，像素高度 ${heights.distinct()}", 1, heights.distinct().size)
+        assertEquals("开合过程不能改变行距", 1, gaps.distinct().size)
+        assertEquals("键盘显示期间列表不应反复上下跳动 $tops", 1, tops.distinct().size)
+        assertEquals("首行不能被重新吸附", setOf("朝露超市 · 湖畔"), anchors.toSet())
+        for (i in 2 until steps.lastIndex) {
+            val movement = (steps[i] - 76).coerceAtLeast(0) * density
+            assertEquals("操作区应跟随键盘移动一次", movement, bottoms[1] - bottoms[i], 2f)
+        }
+        assertEquals(bottoms.first(), bottoms.last(), 2f)
+        assertFalse(node(field, SemanticsActions.SetText).config[SemanticsProperties.Focused])
+    }
+
     @Test fun focusWithoutASoftKeyboardSurvivesInputAndFiltering() = render {
         val field = node(search, SemanticsActions.RequestFocus)
         assertTrue(field.config[SemanticsActions.RequestFocus].action!!.invoke())
@@ -206,12 +260,6 @@ class MerchantMergeLayoutTest {
         frames.advance(root)
         val density = root.resources.displayMetrics.density
         val keyboard = (240 * density).toInt()
-        fun sendIme(pixels: Int) {
-            val type = WindowInsets.Type.ime()
-            root.dispatchApplyWindowInsets(WindowInsets.Builder().setVisible(type, pixels > 0)
-                .setInsets(type, Insets.of(0, 0, 0, pixels)).build())
-            layoutWindow()
-        }
         sendIme(keyboard)
         assertTrue(node(search, SemanticsActions.SetText).config[SemanticsProperties.Focused])
         drawPage("keyboard")
