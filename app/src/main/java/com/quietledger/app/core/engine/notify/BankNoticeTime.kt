@@ -58,12 +58,18 @@ internal fun String.withoutOrderField() = orderLabel.find(this)?.let { substring
 
 internal object BankNoticeRows {
     /** 一笔的详情可能换行，只有多行各自带动账金额时才拆开，绝不把不同 textLines 拼成一笔。 */
-    fun read(payload: NotificationPayload, hasAmount: (String) -> Boolean): List<BankNoticeRow> {
+    fun read(payload: NotificationPayload, reject: Regex, hasAmount: (String) -> Boolean): List<BankNoticeRow> {
         val rows = payload.textLines.filter(String::isNotBlank).ifEmpty { listOf(payload.text) }
             .flatMap { raw ->
                 val body = raw.trim().bankText()
-                val entries = body.lines().filter(hasAmount)
-                if (entries.size > 1) entries else listOf(body)
+                val lines = body.lines()
+                val entries = lines.filter(hasAmount)
+                if (entries.size <= 1) return@flatMap listOf(body)
+                // 单独一行的失败或验证码无法归属到某笔。保留这份正文交给原规则拒绝，其他 textLines 独立处理。
+                val unsafe = lines.size != entries.size && body.withoutBankSafetyFooter().lineSequence().any { line ->
+                    (reject.containsMatchIn(line) || bankPromotion.containsMatchIn(line)) && !hasAmount(line)
+                }
+                if (unsafe) listOf(body) else entries
             }.filter(String::isNotBlank)
             .map { BankNoticeRow(it, parseTime(it, payload.postTime)) }
         if (rows.size < 2) return rows

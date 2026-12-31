@@ -37,7 +37,7 @@ internal object BankNotificationParser {
         if (payload.packageName != bank.packageName || payload.postTime <= 0) return emptyList()
         val heading = payload.title.bankText()
         if (reject.containsMatchIn(heading) || bankPromotion.containsMatchIn(heading)) return emptyList()
-        val rows = BankNoticeRows.read(payload) { amount.containsMatchIn(it.substringBeforeBalance()) }
+        val rows = BankNoticeRows.read(payload, reject) { amount.containsMatchIn(it.substringBeforeBalance()) }
         val title = heading.substringBeforeBalance()
         if (rows.isEmpty()) return listOfNotNull(parseRow(bank, "", title, payload.postTime))
         return rows.mapNotNull { row ->

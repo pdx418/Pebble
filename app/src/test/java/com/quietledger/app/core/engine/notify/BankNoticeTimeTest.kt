@@ -1,5 +1,9 @@
 package com.quietledger.app.core.engine.notify
 
+import android.app.Notification
+import android.content.Context
+import android.service.notification.StatusBarNotification
+import androidx.test.core.app.ApplicationProvider
 import com.quietledger.app.core.engine.cmb.CmbQueryParser.Channel
 import com.quietledger.app.core.engine.notify.NotifyEvent.BankMovement
 import com.quietledger.app.core.engine.payment.PayChannel
@@ -13,6 +17,9 @@ import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
 
 /** 全部为虚构通知。 */
 class BankNoticeTimeTest {
@@ -258,6 +265,62 @@ class BankNoticeTimeTest {
             val payload = assemblePayload(summary, listOf(summary, child), late)
             assertEquals(listOf(sample, sample), payload.textLines)
             assertEquals(2, NotificationRouter.routeAll(payload).size)
+        }
+    }
+}
+
+/** 通过 Android 展开正文和独立明细入口验证，通知与账户均为虚构数据。 */
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34])
+class BankExpandedNoticeTest {
+    private val first = "您账户1234于12月31日19:04消费1元"
+    private val second = "您账户1234于12月31日19:05消费2元"
+    private val third = "您账户1234于12月31日19:06消费3元"
+    private val post = LocalDateTime.of(2026, 12, 31, 19, 11, 52).atZone(LedgerZone.DEFAULT).toInstant().toEpochMilli()
+    private val packages = listOf(PackageWhitelist.CMB) + BankApp.entries.map { it.packageName }
+
+    private fun amounts(pkg: String, style: Notification.Style): List<Long> {
+        val notification = Notification.Builder(ApplicationProvider.getApplicationContext<Context>(), "capture")
+            .setContentTitle("动账通知").setContentText("展开查看").setStyle(style).build()
+        val sbn = StatusBarNotification(pkg, pkg, 21, null, 1000, 0, 0,
+            notification, android.os.Process.myUserHandle(), post)
+        val payload = requireNotNull(NotificationPayloadReader.readBank(sbn) { emptyList() })
+        return NotificationRouter.routeAll(payload).map {
+            when (it) {
+                is NotifyEvent.CmbDebit -> it.amountCents
+                is BankMovement -> {
+                    assertEquals(BankMovement.Kind.DEBIT, it.kind)
+                    it.amountCents
+                }
+                else -> error("意外的动账类型")
+            }
+        }
+    }
+
+    @Test fun separateFailureLineCannotBecomeASuccessfulDebit() {
+        for (pkg in packages) {
+            val text = "$first\n交易失败，未扣款\n$second"
+            assertFalse(pkg, 100L in amounts(pkg, Notification.BigTextStyle().bigText(text)))
+            assertEquals(pkg, listOf(300L), amounts(pkg, Notification.InboxStyle().addLine(text).addLine(third)))
+        }
+    }
+
+    @Test fun leadingCodeInvalidatesTheWholeExpandedBodyButNotOtherInboxEntries() {
+        for (pkg in packages) {
+            val text = "交易驗證碼：345678\n$first\n$second\n请勿泄露验证码。"
+            assertEquals(pkg, emptyList<Long>(), amounts(pkg, Notification.BigTextStyle().bigText(text)))
+            assertEquals(pkg, listOf(300L), amounts(pkg, Notification.InboxStyle().addLine(text).addLine(third)))
+        }
+    }
+
+    @Test fun standaloneSafetyFooterAndIndependentValidEntriesArePreserved() {
+        for (pkg in packages) {
+            val text = "$first\n$second\n請勿向他人洩露驗證碼！"
+            assertEquals(pkg, listOf(100L, 200L), amounts(pkg, Notification.BigTextStyle().bigText(text)))
+            val inline = "$first，交易失败\n$second\n余额10元"
+            assertEquals(pkg, listOf(200L), amounts(pkg, Notification.BigTextStyle().bigText(inline)))
+            val rows = Notification.InboxStyle().addLine("$first，未扣款").addLine(second).addLine(third)
+            assertEquals(pkg, listOf(200L, 300L), amounts(pkg, rows))
         }
     }
 }

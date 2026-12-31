@@ -73,7 +73,7 @@ object CmbParser {
         if (!PackageWhitelist.isCmb(payload.packageName) || payload.postTime <= 0L) return emptyList()
         val heading = payload.title.bankText()
         if (NOT_COMPLETED.containsMatchIn(heading) || bankPromotion.containsMatchIn(heading)) return emptyList()
-        return BankNoticeRows.read(payload) { line ->
+        return BankNoticeRows.read(payload, NOT_COMPLETED) { line ->
             val text = line.substringBeforeBalance()
             extractAmountText(text) != null || REFUND_AMOUNT_REGEX.containsMatchIn(text) || CREDIT_AMOUNT_REGEX.containsMatchIn(text)
         }.filterNot { NOT_COMPLETED.containsMatchIn(it.body.withoutBankSafetyFooter()) || bankPromotion.containsMatchIn(it.body) }
