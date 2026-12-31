@@ -22,9 +22,11 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.semantics.Role
@@ -36,6 +38,7 @@ import androidx.compose.ui.unit.dp
 import com.quietledger.app.core.model.Money
 import com.quietledger.app.core.ui.theme.*
 import com.quietledger.app.feature.ledger.common.*
+import kotlin.math.roundToInt
 import kotlinx.coroutines.launch
 
 // AppRoot 的外层已为底栏预留空间，商家归并只需再避让键盘超出底栏的部分。
@@ -55,6 +58,21 @@ private fun List<ShopSummary>.totals() = ShopStats(sumOf { it.stats.count }, sum
 private fun Map<String, ShopSummary>.member(key: String) =
     this[key] ?: ShopSummary(ShopName(key, key, null, key), "暂无消费", ShopStats(0, 0L), "")
 
+@Composable
+private fun MergeSection(fraction: Float, content: @Composable () -> Unit) {
+    if (fraction <= 0f) return
+    // 按原尺寸测量，只裁剪、平移和淡出。保留同一个输入框，不缩放文字或重置光标。
+    val motion = if (fraction >= 1f) Modifier else Modifier.clipToBounds().layout { measurable, constraints ->
+        val child = measurable.measure(constraints)
+        val height = (child.height * fraction).roundToInt()
+        layout(child.width, height) {
+            child.placeRelativeWithLayer(0, height - child.height) { alpha = fraction * fraction }
+        }
+    }
+    Box(motion) { content() }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun MergePage(
     book: ShopBook, store: MerchantGroups?, initial: ShopName?, modifier: Modifier,
@@ -176,6 +194,8 @@ internal fun MergePage(
     val density = LocalDensity.current
     val ime = WindowInsets.ime
     val imeVisible by remember(ime, density) { derivedStateOf { ime.getBottom(density) > 0 } }
+    val imeStart = WindowInsets.imeAnimationSource
+    val imeEnd = WindowInsets.imeAnimationTarget
     // 点选商家可能先失焦再收起键盘，保持输入布局直到键盘完全退出。
     var imeField by remember { mutableStateOf<ImeAction?>(null) }
     val editing = if (imeVisible) focused ?: imeField else null
@@ -185,45 +205,58 @@ internal fun MergePage(
         imeField = editing
     }
     BackHandler(editing != null && panel == null) { closeInput() }
-    BoxWithConstraints(modifier.fillMaxSize().imePadding()) {
+    BoxWithConstraints(modifier.fillMaxSize()) {
         val narrow = maxWidth <= 360.dp
         val inset = if (narrow) 11.dp else Dimens.screenPaddingX
-        // 输入期间从第一帧就使用紧凑布局，避免开合动画跨过多个高度阈值。
-        val compact = editing != null || maxHeight < 600.dp
-        val short = editing != null || maxHeight < 450.dp
-        val tiny = maxHeight < 270.dp
-        val search = editing == ImeAction.Search
-        val naming = editing == ImeAction.Done
-        Column(Modifier.fillMaxSize()) {
-            if (editing == null) {
-                Box(Modifier.fillMaxWidth().padding(horizontal = inset).heightIn(min = 52.dp), Alignment.Center) {
-                    if (!short) QuietLedgerText("商家归并", token = TypeTokens.netWorth)
-                    SmallAction("‹ 返回", Modifier.align(Alignment.CenterStart), compact = true) {
-                        back()
-                    }
-                    SmallAction("清空", Modifier.align(Alignment.CenterEnd), compact = true,
-                        enabled = chosen.isNotEmpty() || label.isNotEmpty() || query.isNotEmpty(), onClick = ::clear)
-                }
+        // 常规尺寸由窗口决定，避免随输入法每一帧的剩余空间切换布局。
+        val compact = maxHeight < 600.dp
+        val short = maxHeight < 450.dp
+        val fullHeight = constraints.maxHeight
+        BoxWithConstraints(Modifier.fillMaxSize().imePadding()) {
+            // imePadding 已扣除底栏占用。用当前位移和剩余行程计算开合进度，返回时沿原路展开。
+            val moved = fullHeight - constraints.maxHeight
+            val start = imeStart.getBottom(density)
+            val end = imeEnd.getBottom(density)
+            val remaining = if (start > 0 && end > 0) 0 else (maxOf(start, end) - ime.getBottom(density)).coerceAtLeast(0)
+            val fold = if (editing != null && moved > 0) moved.toFloat() / (moved + remaining) else 0f
+            val expanded = 1f - fold
+            // 以完全弹起时的空间决定哪些区域要收起，停稳后不能留下半行字或半个按钮。
+            val available = with(density) { (constraints.maxHeight - remaining).toDp() }
+            val details = when {
+                short -> 0f
+                available < 300.dp -> expanded
+                else -> 1f
             }
-            val form = Modifier.fillMaxWidth().padding(horizontal = inset)
-            Column(if (search) form else form.quietLedgerCard(QuietLedgerTheme.isDark)
-                .padding(horizontal = if (narrow) 10.dp else 14.dp)) {
-                if (!search) {
-                    if (!naming) {
+            val dock = if (available < 190.dp) expanded else 1f
+            Column(Modifier.fillMaxSize()) {
+                MergeSection(expanded) {
+                    Box(Modifier.fillMaxWidth().padding(horizontal = inset).heightIn(min = 52.dp), Alignment.Center) {
+                        if (!short) QuietLedgerText("商家归并", token = TypeTokens.netWorth)
+                        SmallAction("‹ 返回", Modifier.align(Alignment.CenterStart), compact = true) {
+                            if (editing != null) closeInput() else back()
+                        }
+                        SmallAction("清空", Modifier.align(Alignment.CenterEnd), compact = true,
+                            enabled = chosen.isNotEmpty() || label.isNotEmpty() || query.isNotEmpty(), onClick = ::clear)
+                    }
+                }
+                val form = Modifier.fillMaxWidth().padding(horizontal = inset)
+                Column(form.quietLedgerCard(QuietLedgerTheme.isDark)
+                    .padding(horizontal = if (narrow) 10.dp else 14.dp)) {
+                    MergeSection(expanded) {
                         Row(Modifier.fillMaxWidth().heightIn(min = 46.dp), verticalAlignment = Alignment.CenterVertically) {
                             QuietLedgerText("归并后的名称", Modifier.weight(1f), TypeTokens.buttonLarge)
                             MergeLink("已归并 ${book.groups.size} 组", arrow = true) { show(MergePanel.Groups) }
                         }
                     }
-                    MergeInput(label, false, { focused = it }) { customName = it }
+                    MergeSection(if (editing == ImeAction.Search) expanded else 1f) {
+                        MergeInput(label, false, { focused = it }) { customName = it }
+                    }
+                    MergeSection(details) {
+                        SelectionTotals(chosen.size, totals) { show(MergePanel.Picked) }
+                    }
                 }
-                if (!short || (editing != null && !tiny)) {
-                    SelectionTotals(chosen.size, totals) { show(MergePanel.Picked) }
-                }
-            }
-            if (!naming) {
-                Column(form.padding(top = 4.dp)) {
-                    if (!search && !short) {
+                Column(form) {
+                    MergeSection(if (short) 0f else expanded) {
                         Row(Modifier.fillMaxWidth().heightIn(min = 40.dp), verticalAlignment = Alignment.CenterVertically) {
                             QuietLedgerText("选择原商家", Modifier.weight(1f), TypeTokens.buttonLarge)
                             if (related.isEmpty()) {
@@ -236,28 +269,32 @@ internal fun MergePage(
                             }
                         }
                     }
-                    MergeInput(query, true, { focused = it }) { query = it }
+                    MergeSection(if (editing == ImeAction.Done) expanded else 1f) {
+                        Box(Modifier.padding(top = 4.dp)) {
+                            MergeInput(query, true, { focused = it }) { query = it }
+                        }
+                    }
                 }
-            }
-            val list = Modifier.weight(1f).fillMaxWidth().padding(horizontal = inset, vertical = if (short) 5.dp else 9.dp)
-            if (filtered.isEmpty()) {
-                Column(list.verticalScroll(rememberScrollState()), horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.Center) {
-                    val emptySearch = query.isNotBlank()
-                    QuietLedgerText(when {
-                        emptySearch -> "没有找到匹配的商家"
-                        book.groups.isNotEmpty() -> "所有商家都已归并"
-                        else -> "暂无可归并的商家"
-                    }, token = TypeTokens.subheadline)
-                    if (emptySearch) MergeLink("清除搜索") { closeInput(); query = "" }
-                    else if (book.groups.isNotEmpty()) MergeLink("查看已归并商家") { show(MergePanel.Groups) }
+                val list = Modifier.weight(1f).fillMaxWidth().padding(horizontal = inset, vertical = if (short) 5.dp else 9.dp)
+                if (filtered.isEmpty()) {
+                    Column(list.verticalScroll(rememberScrollState()), horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.Center) {
+                        val emptySearch = query.isNotBlank()
+                        QuietLedgerText(when {
+                            emptySearch -> "没有找到匹配的商家"
+                            book.groups.isNotEmpty() -> "所有商家都已归并"
+                            else -> "暂无可归并的商家"
+                        }, token = TypeTokens.subheadline)
+                        if (emptySearch) MergeLink("清除搜索") { closeInput(); query = "" }
+                        else if (book.groups.isNotEmpty()) MergeLink("查看已归并商家") { show(MergePanel.Groups) }
+                    }
+                } else {
+                    // 解除归并后原来的首行可能降到恢复的商家之后，不能继续锚定它。
+                    key(query, book.groups) { MerchantChoices(filtered, keys, list, ::toggle) }
                 }
-            } else {
-                // 解除归并后原来的首行可能降到恢复的商家之后，不能继续锚定它。
-                key(query, book.groups) { MerchantChoices(filtered, keys, list, ::toggle) }
-            }
-            if (!tiny || editing == null) {
-                MergeDock(hint, showNote = !short || editing != null, compact = compact, onPreview = ::preview)
+                MergeSection(dock) {
+                    MergeDock(hint, details, compact, onPreview = ::preview)
+                }
             }
         }
     }
@@ -409,11 +446,11 @@ private fun RowScope.MerchantLine(row: ShopSummary, selected: Boolean = false, c
 }
 
 @Composable
-private fun MergeDock(hint: String?, showNote: Boolean, compact: Boolean, onPreview: () -> Unit) {
+private fun MergeDock(hint: String?, details: Float, compact: Boolean, onPreview: () -> Unit) {
     val c = QuietLedgerTheme.colors
     Column(Modifier.fillMaxWidth().quietLedgerCard(QuietLedgerTheme.isDark)
         .padding(horizontal = 14.dp, vertical = if (compact) 8.dp else 12.dp)) {
-        if (showNote) {
+        MergeSection(details) {
             Row(Modifier.padding(bottom = if (compact) 6.dp else 10.dp),
                 verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(9.dp)) {
                 LedgerGlyph(GlyphKind.PRIVACY, c.green, Modifier.size(21.dp))
