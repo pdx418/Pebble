@@ -51,6 +51,7 @@ import com.quietledger.app.feature.ledger.ledger.LedgerContent; import com.quiet
 import com.quietledger.app.feature.ledger.ledger.LedgerFilter
 import com.quietledger.app.feature.ledger.ledger.LedgerSearchScreen
 import com.quietledger.app.feature.ledger.ledger.LedgerSubTab
+import com.quietledger.app.feature.ledger.ledger.merchantTabInsets
 import com.quietledger.app.feature.ledger.ledger.LedgerViewModel
 import com.quietledger.app.feature.settings.AutoBackupSheet
 import com.quietledger.app.feature.settings.CapturePermissions
@@ -297,6 +298,7 @@ fun AppRoot(
                             onOpenCapturePermissions = openCapture,
                             onDeleteTxs = { ids -> ledgerViewModel.removeTxs(ids) { hint -> ledgerHint = hint } },
                             onSelectMonth = ledgerViewModel::selectMonth,
+                            modifier = merchantTabInsets(ledgerSubTab, inner),
                             selectedSubTab = ledgerSubTab,
                             merchantViewModel = ledgerViewModel,
                             onSelectSubTab = { ledgerSubTab = it },

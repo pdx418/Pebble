@@ -30,7 +30,6 @@ import java.time.YearMonth
 import java.time.format.DateTimeFormatter
 import com.quietledger.app.core.model.LedgerZone
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 @Composable
@@ -66,9 +65,9 @@ internal fun MerchantPages(
         }
     }
     if (merge) {
-        MergePage(book, store, shop, modifier, { merge = false }) { key ->
+        MergePage(book, store, shop, modifier, { merge = false }) {
             merge = false
-            shopId = key
+            shopId = null
             period = ShopPeriod.ALL
             mode = CategoryExpenseMode.NET
             query = ""
@@ -319,172 +318,6 @@ private fun ShopDetail(
                 }
             }
             item { Caption("消费金额按原订单抵扣退款。已全退的订单保留明细，跨月退款不改历史月报。") }
-        }
-    }
-}
-
-// 汇总、明细标题、每行商家和金额共用两条对齐线。
-private val mergeInset = 16.dp
-
-@Composable
-private fun MergeLines(keys: Set<String>, members: List<ShopSummary>, modifier: Modifier) {
-    val c = QuietLedgerTheme.colors
-    val byKey = remember(members) { members.associateBy { it.name.key } }
-    Box(modifier.fillMaxWidth().padding(bottom = 12.dp)) {
-        LazyColumn(Modifier.fillMaxWidth().quietLedgerCard(QuietLedgerTheme.isDark),
-            contentPadding = PaddingValues(horizontal = mergeInset, vertical = 4.dp)) {
-            item {
-                Row(Modifier.fillMaxWidth().padding(vertical = 9.dp), horizontalArrangement = Arrangement.SpaceBetween) {
-                    Caption("商家明细 · ${keys.size} 家")
-                    Caption("净支出")
-                }
-            }
-            items(keys.toList(), key = { it }) { key ->
-                val shop = byKey[key]
-                Box(Modifier.fillMaxWidth().height(.5.dp).background(c.separator))
-                Row(Modifier.fillMaxWidth().heightIn(min = 42.dp).padding(vertical = 9.dp),
-                    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    QuietLedgerText(shop?.name?.title ?: key, Modifier.weight(1f), TypeTokens.subheadline)
-                    QuietLedgerText(Money.formatYuan(shop?.stats?.total ?: 0L), token = TypeTokens.subheadline)
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun MergePage(
-    book: ShopBook, store: MerchantGroups?, initial: ShopName?, modifier: Modifier,
-    back: () -> Unit, onSaved: (String?) -> Unit,
-) {
-    val c = QuietLedgerTheme.colors
-    val scope = rememberCoroutineScope()
-    val seed = initial?.takeIf { it.key.isNotBlank() && it.group == null }
-    var picked by rememberSaveable { mutableStateOf(listOfNotNull(seed?.key)) }
-    var label by rememberSaveable { mutableStateOf(seed?.title.orEmpty()) }
-    var query by rememberSaveable { mutableStateOf("") }
-    var confirm by remember { mutableStateOf(false) }
-    var removing by remember { mutableStateOf<String?>(null) }
-    var busy by remember { mutableStateOf(false) }
-    val pendingName = removing ?: label.trim()
-    val chosen = removing?.let { book.groups[it] }.orEmpty().ifEmpty { picked.toSet() }
-    val members = book.originals.filter { it.name.key in chosen }
-    val summary = ShopStats(members.sumOf { it.stats.count }, members.sumOf { it.stats.total })
-    fun clear() { picked = emptyList(); query = ""; label = "" }
-    fun toggle(row: ShopSummary) {
-        val key = row.name.key
-        val prev = book.originals.firstOrNull { it.name.key == picked.firstOrNull() }?.name?.title
-        picked = if (key in picked) picked - key else picked + key
-        if (label.isBlank() || label == prev || picked.isEmpty())
-            label = book.originals.firstOrNull { it.name.key == picked.firstOrNull() }?.name?.title.orEmpty()
-    }
-    fun save() {
-        val name = pendingName
-        val keys = chosen.toSet()
-        val remove = removing != null
-        if (busy || store == null) return
-        busy = true
-        scope.launch {
-            val error = store.change(name, keys, remove)
-            busy = false
-            if (error == null) {
-                QuietToastController.show(if (remove) "已解除归并" else "已归并，原账单名称保留")
-                onSaved(if (remove) null else "group:$name")
-            } else QuietToastController.show(error)
-        }
-    }
-    val sources = rememberLazyListState()
-    val preview = confirm || removing != null
-    val cancel = { confirm = false; removing = null }
-    BackHandler(preview || busy) { if (!busy) cancel() }
-    Column(modifier.fillMaxSize().padding(horizontal = Dimens.screenPaddingX).imePadding()) {
-        ShopTop(when { removing != null -> "解除归并"; confirm -> "确认归并"; else -> "商家归并" },
-            { if (!busy) { if (preview) cancel() else back() } },
-            if (preview) "取消" else "清空", { if (!busy) { if (preview) cancel() else clear() } })
-        if (preview) {
-            QuietLedgerCard(Modifier.fillMaxWidth().padding(top = 4.dp, bottom = 10.dp)) {
-                Column(Modifier.padding(horizontal = mergeInset, vertical = 13.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    QuietLedgerText(pendingName, token = TypeTokens.amount)
-                    AmountRow("合计净支出 · ${summary.count} 次", summary.total, true)
-                    Caption(if (removing == null) "下列商家将统一显示在排行和退款推荐中。" else "以下名称将恢复独立统计。已关联退款不变。")
-                }
-            }
-            MergeLines(chosen, members, Modifier.weight(1f))
-        } else {
-            LazyColumn(Modifier.weight(1f), state = sources,
-                verticalArrangement = Arrangement.spacedBy(7.dp), contentPadding = PaddingValues(bottom = 12.dp)) {
-                if (book.groups.isNotEmpty()) item { Name("已归并") }
-                items(book.groups.keys.toList(), key = { "group:$it" }) { name ->
-                    QuietLedgerCard(Modifier.fillMaxWidth()) {
-                        Row(Modifier.padding(11.dp), verticalAlignment = Alignment.CenterVertically) {
-                            Column(Modifier.weight(1f)) {
-                                Name(name)
-                                Caption(book.groups.getValue(name).joinToString("、") { key ->
-                                    book.originals.firstOrNull { it.name.key == key }?.name?.title ?: key
-                                })
-                            }
-                            SmallAction("解除", compact = true) { removing = name }
-                        }
-                    }
-                }
-                item {
-                    QuietLedgerCard(Modifier.fillMaxWidth()) {
-                        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(9.dp)) {
-                            Name("归并后的名称 · 已选 ${picked.size} 个")
-                            ShopInput(label, "输入商家名称", Modifier.fillMaxWidth()) { label = it.take(30) }
-                            if (members.isNotEmpty()) Caption(members.joinToString("、") { it.name.title })
-                            AmountRow("全部净支出 · ${summary.count} 次", summary.total, true)
-                        }
-                    }
-                }
-                item {
-                    // 只提供勾选捷径，用户仍可取消单项并在归并前逐一核对。
-                    val prefix = (picked.firstOrNull() ?: merchantKey(query)).take(2)
-                    val related = book.originals.filter { it.name.group == null && it.name.key !in picked &&
-                        prefix.length == 2 && it.name.key.startsWith(prefix) }
-                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween) {
-                        Name("选择原商家")
-                        if (related.isNotEmpty()) SmallAction("选择「$prefix」相关名称", compact = true) {
-                            related.forEach { toggle(it) }
-                            query = ""
-                        }
-                    }
-                    ShopInput(query, "搜索商家、别名或原始名称", Modifier.fillMaxWidth().padding(top = 7.dp)) { query = it }
-                }
-                val filtered = book.originals.filter { it.name.group == null && merchantKey(query) in it.search }
-                if (filtered.isEmpty()) item { Caption("没有可选的独立商家") }
-                items(filtered, key = { "source:${it.name.key}" }) { row ->
-                    val active = row.name.key in picked
-                    val shape = RoundedCornerShape(15.dp)
-                    Row(Modifier.fillMaxWidth().clip(shape)
-                        .background(if (active) c.green.copy(.09f) else c.bgSecondary)
-                        .border(1.dp, if (active) c.green else c.separatorSoft, shape)
-                        .semantics { selected = active }.clickable(role = Role.Checkbox) { toggle(row) }
-                        .padding(12.dp), verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Box(Modifier.size(21.dp).clip(RoundedCornerShape(6.dp))
-                            .border(1.dp, if (active) c.green else c.labelSecondary, RoundedCornerShape(6.dp)),
-                            contentAlignment = Alignment.Center) {
-                            if (active) LedgerGlyph(GlyphKind.CHECK, c.green, Modifier.size(16.dp))
-                        }
-                        Column(Modifier.weight(1f)) {
-                            Name(row.name.title)
-                            Caption("${row.stats.count} 次 · ${row.category}")
-                        }
-                        Name(Money.formatYuan(row.stats.total))
-                    }
-                }
-            }
-        }
-        Caption("只影响商家统计和退款推荐，保留原账单名称和分类。")
-        SmallAction(when { busy -> "正在保存…"; removing != null -> "确认解除"; confirm -> "确认归并"
-            else -> "预览归并结果" }, Modifier.fillMaxWidth().padding(vertical = 6.dp), primary = true, compact = true,
-            enabled = !busy && (removing != null || members.size >= 2 && label.isNotBlank())) {
-            if (preview) save()
-            else if (book.originals.any { it.name.key !in picked && merchantKey(label) == merchantKey(it.name.title) })
-                QuietToastController.show("已有同名商家，请把它一起选中或换个名称")
-            else confirm = true
         }
     }
 }

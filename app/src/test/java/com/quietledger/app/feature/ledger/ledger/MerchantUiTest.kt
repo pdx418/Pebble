@@ -22,7 +22,10 @@ import androidx.compose.ui.unit.dp
 import com.quietledger.app.core.model.ReviewStatus
 import com.quietledger.app.core.model.Transaction
 import com.quietledger.app.core.model.TxType
+import com.quietledger.app.core.ui.ComposeFrames
 import com.quietledger.app.core.ui.theme.QuietLedgerTheme
+import org.junit.Rule
+import org.robolectric.shadows.ShadowDialog
 import java.time.LocalDate
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -37,6 +40,7 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], qualifiers = "w320dp-h640dp-xxhdpi")
 class MerchantUiTest {
+    @get:Rule val sheetFrames = ComposeFrames()
     private lateinit var activity: ComponentActivity
     private val frames = BroadcastFrameClock()
     private var frameTime = 0L
@@ -78,6 +82,12 @@ class MerchantUiTest {
         assertTrue(scroll(index))
     }
 
+    private fun visibleNodes(): List<SemanticsNode> {
+        val dialog = ShadowDialog.getLatestDialog()?.takeIf { it.isShowing }
+        return if (dialog == null) collectSemanticsNodes(activity)
+            else sheetFrames.nodes(requireNotNull(dialog.window).decorView, 6)
+    }
+
     private fun await(label: String, click: Boolean = false) {
         var texts: List<String> = emptyList()
         repeat(30) {
@@ -95,7 +105,7 @@ class MerchantUiTest {
             view.measure(View.MeasureSpec.makeMeasureSpec(960, View.MeasureSpec.EXACTLY),
                 View.MeasureSpec.makeMeasureSpec(1920, View.MeasureSpec.EXACTLY))
             view.layout(0, 0, 960, 1920)
-            val nodes = collectSemanticsNodes(activity)
+            val nodes = visibleNodes()
             fun text(node: SemanticsNode) = node.config.getOrNull(SemanticsProperties.Text)?.map { it.text }.orEmpty()
             texts = nodes.flatMap(::text)
             val node = nodes.firstOrNull { label in text(it) && (!click || it.config.getOrNull(SemanticsActions.OnClick) != null) }
@@ -129,24 +139,24 @@ class MerchantUiTest {
             await("2026-11 · 净支出")
             await("归并", true)
             await("商家归并")
-            scrollTo(1)
+            await("还需选择 1 个商家")
             await("选择「京东」相关名称", true)
             await("预览归并结果", true)
-            await("合计净支出 · 2 次")
+            await("2 家商家 · 2 次")
+            await("净支出")
             await("¥139.80")
-            await("商家明细 · 2 家")
             await("京东自营")
-            val nodes = collectSemanticsNodes(activity)
+            val nodes = visibleNodes()
             fun bounds(vararg labels: String) = nodes.filter { node ->
                 node.config.getOrNull(SemanticsProperties.Text)?.any { it.text in labels } == true
             }.map { it.boundsInRoot }
-            val names = bounds("京东商城", "京东自营", "商家明细 · 2 家")
-            val values = bounds("¥139.80", "¥69.90", "净支出")
+            val names = bounds("京东商城", "京东自营", "2 家商家 · 2 次")
+            val values = bounds("¥139.80", "¥69.90")
             assertEquals(4, names.size)
-            assertEquals(4, values.size)
+            assertEquals(3, values.size)
             assertTrue("商家名须与汇总首字对齐", names.maxOf { it.left } - names.minOf { it.left } <= 1f)
             assertTrue("金额须与合计右对齐", values.maxOf { it.right } - values.minOf { it.right } <= 1f)
-            await("取消", true)
+            await("返回修改", true)
             await("商家归并")
         }
     }
