@@ -34,6 +34,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.quietledger.app.core.model.Money
 import com.quietledger.app.core.ui.theme.*
@@ -276,21 +277,34 @@ internal fun MergePage(
                     }
                 }
                 val list = Modifier.weight(1f).fillMaxWidth().padding(horizontal = inset, vertical = if (short) 5.dp else 9.dp)
-                if (filtered.isEmpty()) {
-                    Column(list.verticalScroll(rememberScrollState()), horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.Center) {
-                        val emptySearch = query.isNotBlank()
-                        QuietLedgerText(when {
-                            emptySearch -> "没有找到匹配的商家"
-                            book.groups.isNotEmpty() -> "所有商家都已归并"
-                            else -> "暂无可归并的商家"
-                        }, token = TypeTokens.subheadline)
-                        if (emptySearch) MergeLink("清除搜索") { closeInput(); query = "" }
-                        else if (book.groups.isNotEmpty()) MergeLink("查看已归并商家") { show(MergePanel.Groups) }
+                BoxWithConstraints(list) {
+                    val gap = 7.dp
+                    // 按页面初次布局能容纳的整行数确定行高。键盘开合、搜索和勾选都沿用该值。
+                    val rowHeight = remember(fullHeight, constraints.maxWidth, density) {
+                        with(density) {
+                            val gapPx = gap.roundToPx()
+                            val minPx = (40.dp * fontScale + 10.dp).coerceAtLeast(56.dp).roundToPx()
+                            val space = constraints.maxHeight + gapPx
+                            val rows = (space / (minPx + gapPx)).coerceAtLeast(1)
+                            (space / rows - gapPx).coerceIn(minPx, maxOf(minPx, 62.dp.roundToPx())).toDp()
+                        }
                     }
-                } else {
-                    // 解除归并后原来的首行可能降到恢复的商家之后，不能继续锚定它。
-                    key(query, book.groups) { MerchantChoices(filtered, keys, list, ::toggle) }
+                    if (filtered.isEmpty()) {
+                        Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()), horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.Center) {
+                            val emptySearch = query.isNotBlank()
+                            QuietLedgerText(when {
+                                emptySearch -> "没有找到匹配的商家"
+                                book.groups.isNotEmpty() -> "所有商家都已归并"
+                                else -> "暂无可归并的商家"
+                            }, token = TypeTokens.subheadline)
+                            if (emptySearch) MergeLink("清除搜索") { closeInput(); query = "" }
+                            else if (book.groups.isNotEmpty()) MergeLink("查看已归并商家") { show(MergePanel.Groups) }
+                        }
+                    } else {
+                        // 解除归并后原来的首行可能降到恢复的商家之后，不能继续锚定它。
+                        key(query, book.groups) { MerchantChoices(filtered, keys, rowHeight, gap, ::toggle) }
+                    }
                 }
                 MergeSection(dock) {
                     MergeDock(hint, details, compact, onPreview = ::preview)
@@ -393,39 +407,36 @@ private fun ClearIcon(description: String, onClick: () -> Unit) {
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun MerchantChoices(rows: List<ShopSummary>, picked: Set<String>, modifier: Modifier, toggle: (ShopSummary) -> Unit) {
+private fun BoxWithConstraintsScope.MerchantChoices(
+    rows: List<ShopSummary>, picked: Set<String>, rowHeight: Dp, gap: Dp, toggle: (ShopSummary) -> Unit,
+) {
     val c = QuietLedgerTheme.colors
     val density = LocalDensity.current
     val state = rememberLazyListState()
-    BoxWithConstraints(modifier) {
-        val gap = 7.dp
-        // 行高只跟随字号。按整行裁定列表可用高度，不把键盘每帧腾出的空间分摊给各行。
-        val rowHeight = (40.dp * density.fontScale + 10.dp).coerceAtLeast(62.dp)
-        val viewport = with(density) {
-            val gapPx = gap.roundToPx()
-            val stride = rowHeight.roundToPx() + gapPx
-            val slots = ((constraints.maxHeight + gapPx) / stride).coerceAtLeast(1)
-            (slots * stride - gapPx).toDp()
-        }
-        val shape = RoundedCornerShape(15.dp)
-        val check = RoundedCornerShape(7.dp)
-        LazyColumn(Modifier.fillMaxWidth().height(viewport), state = state, verticalArrangement = Arrangement.spacedBy(gap),
-            flingBehavior = rememberSnapFlingBehavior(state, snapPosition = SnapPosition.Start)) {
-            items(rows, key = { it.name.key }) { row ->
-                val active = row.name.key in picked
-                Row(Modifier.fillMaxWidth().height(rowHeight).clip(shape)
-                    .background(c.bgSecondary).background(if (active) c.green.copy(.10f) else Color.Transparent)
-                    .border(if (active) 1.5.dp else 1.dp, if (active) c.green else c.separator, shape)
-                    .toggleable(active, role = Role.Checkbox) { toggle(row) }
-                    .padding(horizontal = 10.dp), verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(9.dp)) {
-                    Box(Modifier.size(22.dp).clip(check).background(if (active) pineButton else c.bgSecondary)
-                        .border(1.5.dp, if (active) pineButton else c.labelSecondary, check),
-                        contentAlignment = Alignment.Center) {
-                        if (active) LedgerGlyph(GlyphKind.CHECK, Color.White, Modifier.size(16.dp))
-                    }
-                    MerchantLine(row, selected = active, compact = true)
+    val viewport = with(density) {
+        val gapPx = gap.roundToPx()
+        val stride = rowHeight.roundToPx() + gapPx
+        val slots = ((constraints.maxHeight + gapPx) / stride).coerceAtLeast(1)
+        (slots * stride - gapPx).toDp()
+    }
+    val shape = RoundedCornerShape(15.dp)
+    val check = RoundedCornerShape(7.dp)
+    LazyColumn(Modifier.fillMaxWidth().height(viewport), state = state, verticalArrangement = Arrangement.spacedBy(gap),
+        flingBehavior = rememberSnapFlingBehavior(state, snapPosition = SnapPosition.Start)) {
+        items(rows, key = { it.name.key }) { row ->
+            val active = row.name.key in picked
+            Row(Modifier.fillMaxWidth().height(rowHeight).clip(shape)
+                .background(c.bgSecondary).background(if (active) c.green.copy(.10f) else Color.Transparent)
+                .border(if (active) 1.5.dp else 1.dp, if (active) c.green else c.separator, shape)
+                .toggleable(active, role = Role.Checkbox) { toggle(row) }
+                .padding(horizontal = 10.dp), verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(9.dp)) {
+                Box(Modifier.size(22.dp).clip(check).background(if (active) pineButton else c.bgSecondary)
+                    .border(1.5.dp, if (active) pineButton else c.labelSecondary, check),
+                    contentAlignment = Alignment.Center) {
+                    if (active) LedgerGlyph(GlyphKind.CHECK, Color.White, Modifier.size(16.dp))
                 }
+                MerchantLine(row, selected = active, compact = true)
             }
         }
     }
