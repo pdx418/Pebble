@@ -22,6 +22,7 @@ import com.quietledger.app.core.model.TxType
 import com.quietledger.app.core.ui.ComposeFrames
 import com.quietledger.app.core.ui.theme.QuietLedgerTheme
 import java.time.LocalDate
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -62,8 +63,10 @@ class MerchantMergeFlowTest {
         payment(1, east, 2_000, 800), payment(2, east, 900), payment(3, west, 1_250), payment(4, other, 3_000),
     )
 
-    private fun book(groups: Map<String, Set<String>>) =
-        ShopBook.build(rows, emptyList(), groups, emptyMap(), mapOf("dining" to "餐饮"), LedgerZone.DEFAULT, today)
+    private val transactions = MutableStateFlow(rows)
+
+    private fun book(groups: Map<String, Set<String>>, payments: List<TransactionEntity> = transactions.value) =
+        ShopBook.build(payments, emptyList(), groups, emptyMap(), mapOf("dining" to "餐饮"), LedgerZone.DEFAULT, today)
 
     private fun savedGroups() = runBlocking { MerchantGroups(activity.applicationContext).read() }
 
@@ -75,8 +78,9 @@ class MerchantMergeFlowTest {
             activity.setContent {
                 QuietLedgerTheme(darkTheme = false) {
                     val groups by store.changes.collectAsState(initial = emptyMap())
-                    val current = remember(groups) { book(groups) }
-                    MerchantPages(current, store, {}, Modifier) {}
+                    val payments by transactions.collectAsState()
+                    val current = remember(groups, payments) { book(groups, payments) }
+                    MerchantPages(current, store, {}, Modifier, latestBook = { book(groups) }) {}
                 }
             }
             click("归并商家")
@@ -85,6 +89,44 @@ class MerchantMergeFlowTest {
         } finally {
             controller.pause().stop().destroy()
             shadowOf(Looper.getMainLooper()).idle()
+        }
+    }
+
+    @Test fun confirmInTheSameFrameAsANetChangeRequiresAnotherPreview() = withMerchants {
+        click(east)
+        click(west)
+        click("预览归并结果")
+        find("¥29.50")
+        val confirm = find("确认归并").config[SemanticsActions.OnClick].action!!
+        // 不推进帧。模拟最新账本已发出、画面仍是旧预览时点下确认。
+        transactions.value = rows.map { if (it.id == 1L) it.copy(effectiveAmountCents = 900L) else it }
+        assertTrue(confirm())
+        find("商家归并")
+        assertTrue(savedGroups().isEmpty())
+        find("已选 2 家")
+        click("预览归并结果")
+        find("¥30.50")
+        click("确认归并")
+        find("已完成归并")
+        assertEquals(1, savedGroups().size)
+    }
+
+    @Test fun unmergeShowsBothRestoredShopsAboveThePriorFirstRow() {
+        transactions.value = rows + payment(5, west, 500) +
+            (6L..25L).map { payment(it, "纸鸢书店$it", 100) }
+        withMerchants {
+            click(east)
+            click(west)
+            click("预览归并结果")
+            click("确认归并")
+            click("继续归并")
+            click("已归并 1 组")
+            click("解除")
+            click("确认解除")
+            find("已归并 0 组")
+            val visibleRows = visible().filter { it.config.getOrNull(SemanticsProperties.Role) == Role.Checkbox &&
+                !it.boundsInRoot.isEmpty }
+            assertEquals(setOf(east, west), visibleRows.take(2).map { it.labels().first() }.toSet())
         }
     }
 

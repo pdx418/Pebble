@@ -207,8 +207,9 @@ fun LedgerContent(
     BackHandler(enabled = selectionMode) { selectionModeActive = false; selectedIds = emptySet() }
 
     if (activeSubTab == LedgerSubTab.MERCHANTS) {
-        val book = merchantViewModel?.shopBook?.collectAsState()?.value
-        MerchantPages(book, merchantViewModel?.merchantGroups, onOpenTx, modifier) { search ->
+        val books = merchantViewModel?.shopBook
+        val book = books?.collectAsState()?.value
+        MerchantPages(book, merchantViewModel?.merchantGroups, onOpenTx, modifier, latestBook = { books?.value }) { search ->
             LedgerPageHead(showSearchAction = true, searchLabel = "搜索商家", onOpenSearch = search)
             LedgerModeSwitch(activeTab = activeSubTab, sliderPosition = sliderPosition, onSelectTab = switchSubTab)
         }

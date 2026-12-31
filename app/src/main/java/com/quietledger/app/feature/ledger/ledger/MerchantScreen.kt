@@ -35,6 +35,7 @@ import kotlinx.coroutines.withContext
 @Composable
 internal fun MerchantPages(
     book: ShopBook?, store: MerchantGroups?, onOpen: (Long) -> Unit, modifier: Modifier,
+    latestBook: () -> ShopBook? = { book },
     header: @Composable (() -> Unit) -> Unit,
 ) {
     var period by rememberSaveable { mutableStateOf(ShopPeriod.MONTH) }
@@ -65,7 +66,7 @@ internal fun MerchantPages(
         }
     }
     if (merge) {
-        MergePage(book, store, shop, modifier, { merge = false }) {
+        MergePage(book, store, shop, modifier, { merge = false }, latestBook = latestBook) {
             merge = false
             shopId = null
             period = ShopPeriod.ALL

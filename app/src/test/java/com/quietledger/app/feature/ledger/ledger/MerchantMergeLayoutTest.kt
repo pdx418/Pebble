@@ -61,7 +61,7 @@ class MerchantMergeLayoutTest {
                     QuietLedgerTheme(darkTheme = dark) {
                         Scaffold(bottomBar = { Spacer(Modifier.fillMaxWidth().height(76.dp)) }) { inner ->
                             Box(Modifier.fillMaxSize().padding(inner)) {
-                                MergePage(book, null, null, merchantTabInsets(LedgerSubTab.MERCHANTS, inner), {}, {})
+                                MergePage(book, null, null, merchantTabInsets(LedgerSubTab.MERCHANTS, inner), {}) {}
                             }
                         }
                     }
@@ -181,6 +181,15 @@ class MerchantMergeLayoutTest {
         assertEquals("", node("归并后的名称", SemanticsActions.SetText).config[SemanticsProperties.EditableText].text)
     }
 
+    @Test fun focusWithoutASoftKeyboardSurvivesInputAndFiltering() = render {
+        val field = node(search, SemanticsActions.RequestFocus)
+        assertTrue(field.config[SemanticsActions.RequestFocus].action!!.invoke())
+        val input = node(search, SemanticsActions.SetText)
+        assertTrue(input.config[SemanticsActions.SetText].action!!.invoke(AnnotatedString("清风")))
+        node("清风茶屋")
+        assertTrue(node(search, SemanticsActions.SetText).config[SemanticsProperties.Focused])
+    }
+
     @Test @Config(qualifiers = "w320dp-h640dp-xhdpi")
     fun narrowDarkLayoutAndImeOnlyUseTheRemainingSpace() = render(dark = true) {
         click("朝露超市 · 东门")
@@ -204,6 +213,7 @@ class MerchantMergeLayoutTest {
             layoutWindow()
         }
         sendIme(keyboard)
+        assertTrue(node(search, SemanticsActions.SetText).config[SemanticsProperties.Focused])
         drawPage("keyboard")
         verifyRows()
         val visible = node("预览归并结果").boundsInRoot.bottom
@@ -211,6 +221,7 @@ class MerchantMergeLayoutTest {
         assertTrue(node(search, SemanticsActions.SetText).boundsInRoot.bottom < visible)
         sendIme(0)
         drawPage("keyboard-closed")
+        assertFalse(node(search, SemanticsActions.SetText).config[SemanticsProperties.Focused])
         assertEquals(initial, node("预览归并结果").boundsInRoot.bottom, 2f)
         verifyRows()
         val name = node("归并后的名称", SemanticsActions.RequestFocus)
@@ -220,5 +231,7 @@ class MerchantMergeLayoutTest {
         assertTrue(node("归并后的名称", SemanticsActions.SetText).boundsInRoot.bottom < visible)
         assertEquals(visible, node("预览归并结果").boundsInRoot.bottom, 2f)
         verifyRows()
+        sendIme(0)
+        assertFalse(node("归并后的名称", SemanticsActions.SetText).config[SemanticsProperties.Focused])
     }
 }

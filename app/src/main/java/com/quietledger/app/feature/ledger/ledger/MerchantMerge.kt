@@ -59,7 +59,7 @@ private fun Map<String, ShopSummary>.member(key: String) =
 @Composable
 internal fun MergePage(
     book: ShopBook, store: MerchantGroups?, initial: ShopName?, modifier: Modifier,
-    back: () -> Unit, viewStats: () -> Unit,
+    back: () -> Unit, latestBook: () -> ShopBook? = { book }, viewStats: () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
     val focus = LocalFocusManager.current
@@ -118,15 +118,15 @@ internal fun MergePage(
         picked = if (key in picked) picked - key else picked + key
         if (picked.isEmpty() && panel == MergePanel.Picked) panel = null
     }
-    fun conflict(name: String): Boolean {
+    fun conflict(name: String, source: ShopBook): Boolean {
         val normalized = merchantKey(name)
-        return book.groups.keys.any { merchantKey(it) == normalized } ||
-            book.originals.any { it.name.key !in keys && it.name.key == normalized }
+        return source.groups.keys.any { merchantKey(it) == normalized } ||
+            source.originals.any { it.name.key !in keys && it.name.key == normalized }
     }
     fun preview() {
         closeInput()
         if (hint != null) return
-        if (conflict(label)) QuietToastController.show("已有同名商家，请一起选中或换个名称")
+        if (conflict(label, book)) QuietToastController.show("已有同名商家，请一起选中或换个名称")
         else panel = MergePanel.Preview(label.trim(), chosen, false)
     }
     fun save(draft: MergePanel.Preview) {
@@ -137,8 +137,13 @@ internal fun MergePage(
             return
         }
         val members = draft.rows.mapTo(linkedSetOf()) { it.name.key }
-        val current = if (draft.remove) book.groups[draft.name]?.map(originals::member) else chosen
-        if (current != draft.rows || (!draft.remove && conflict(draft.name))) {
+        // 新账本可以先于 Compose 下一帧到达。按已预览的顺序检查参与归并的商家，
+        // 不因无关商家刷新而中断，也不把新成员或新金额静默带入旧预览。
+        val current = latestBook()?.takeIf { latest ->
+            if (draft.remove) latest.groups[draft.name] == members
+            else picked == members.toList() && !conflict(draft.name, latest)
+        }?.originals?.associateBy { it.name.key }
+        if (current == null || draft.rows.any { current.member(it.name.key) != it }) {
             panel = null
             QuietToastController.show("商家信息已变化，请重新预览")
             return
@@ -170,7 +175,14 @@ internal fun MergePage(
 
     var focused by remember { mutableStateOf<ImeAction?>(null) }
     val density = LocalDensity.current
-    val editing = focused.takeIf { WindowInsets.ime.getBottom(density) > 0 }
+    val imeVisible = WindowInsets.ime.getBottom(density) > 0
+    val editing = focused.takeIf { imeVisible }
+    // 只在软键盘收起时清理原输入框。硬键盘输入和切换焦点不会触发。
+    var imeField by remember { mutableStateOf<ImeAction?>(null) }
+    LaunchedEffect(imeVisible, focused) {
+        if (!imeVisible && imeField != null && imeField == focused) closeInput()
+        imeField = editing
+    }
     BackHandler(editing != null && panel == null) { closeInput() }
     BoxWithConstraints(modifier.fillMaxSize().imePadding()) {
         val narrow = maxWidth <= 360.dp
@@ -238,7 +250,10 @@ internal fun MergePage(
                     if (emptySearch) MergeLink("清除搜索") { closeInput(); query = "" }
                     else if (book.groups.isNotEmpty()) MergeLink("查看已归并商家") { show(MergePanel.Groups) }
                 }
-            } else key(query) { MerchantChoices(filtered, keys, list, ::toggle) }
+            } else {
+                // 解除归并后原来的首行可能降到恢复的商家之后，不能继续锚定它。
+                key(query, book.groups) { MerchantChoices(filtered, keys, list, ::toggle) }
+            }
             if (!tiny || editing == null) {
                 MergeDock(hint, showNote = !short || editing != null, compact = compact, onPreview = ::preview)
             }
