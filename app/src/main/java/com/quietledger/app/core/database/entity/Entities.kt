@@ -129,7 +129,13 @@ data class SyncReviewEntity(
     @ColumnInfo(name = "origin_tx_id") val originTxId: Long,
     val resolved: Boolean = false,
     @ColumnInfo(name = "funding_hint", defaultValue = "''") val fundingHint: String = "",
-)
+) {
+    // 已有唯一扣款，等待下次同步读取付款方式。沿用备份中的原字段，不占用人工收件箱。
+    companion object {
+        const val AUTO_WECHAT = "微信自动核实付款方式"
+        const val AUTO_ALIPAY = "支付宝自动核实付款方式"
+    }
+}
 /** SPEC §6 `pending_signals`：无金额上下文信号，过期后由 Worker 物理删除。 */
 @Entity(
     tableName = "pending_signals",

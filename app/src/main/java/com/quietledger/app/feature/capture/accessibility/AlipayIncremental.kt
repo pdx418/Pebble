@@ -8,6 +8,7 @@ import com.quietledger.app.core.engine.payment.AlipayBillPageParser.Row
 import com.quietledger.app.core.engine.payment.AlipayPayment
 import com.quietledger.app.core.model.DedupHash
 import com.quietledger.app.core.model.LedgerZone
+import com.quietledger.app.feature.capture.AlipayNoticeMatcher
 import java.time.ZoneId
 
 /** 一轮一个实例。只持久化核对起点、列表摘要和订单摘要，账单、余额以 Room 为准。 */
@@ -37,6 +38,7 @@ internal class AlipayIncremental(
     private val confirmed = linkedMapOf<String, String>()
     private val purchases = linkedMapOf<String, Row>()
     private val deferred = mutableSetOf<String>()
+    private val pendingProof = mutableSetOf<String>()
     private var detailCount = 0
     private var complete = false
     private var shortcut = false
@@ -62,12 +64,15 @@ internal class AlipayIncremental(
             // 删账、恢复备份、原单被撤销后不能沿用旧进度。每天至少完整遍历一次列表。
             allowShortcut = !deep && previous.size >= HEAD_COUNT && now - lastAt in 0L..DAY &&
                 priorOrders.values.all { key ->
-                    dao.findByAlipayBill(key) != null ||
-                        dao.review(key)?.let { item ->
-                            if (item.resolved) item.originTxId == 0L
-                            else !cardsChanged || !item.fundingHint.contains("尾号") ||
-                                AlipayBillReview.choices(item, active).size != 1
-                        } == true
+                    dao.findByAlipayBill(key)?.let {
+                        if (AlipayNoticeMatcher.needsLinkedProof(db, it)) pendingProof += key
+                        true
+                    } ?: dao.review(key)?.let { item ->
+                        if (AlipayNoticeMatcher.needsCardProof(db, item)) pendingProof += key
+                        if (item.resolved) item.originTxId == 0L
+                        else !cardsChanged || !item.fundingHint.contains("尾号") ||
+                            AlipayBillReview.choices(item, active).size != 1
+                    } == true
                 }
         }
         val groups = inRange.groupingBy { it.listKey.substringBefore('#') }.eachCount()
@@ -77,11 +82,14 @@ internal class AlipayIncremental(
             val marker = DedupHash.sha256Hex(row.listKey, row.payStatus, row.methodHint)
             if (row.listKey in read) continue
             val oldOrder = priorOrders[marker]
+            val needsProof = oldOrder != null && pendingProof.remove(oldOrder)
             val sameMinute = groups.getValue(row.listKey.substringBefore('#')) > 1
             // 普通同步越过一天后仍须遍历列表，但已经绑定且仍存在的订单无需重开。
             // 未解决的付款账户在完整遍历时再匹配，深度同步始终重读详情。
-            val canReuse = !deep && !sameMinute && row.occurredAt + 120_000L < now &&
-                oldOrder != null && (allowShortcut || dao.findByAlipayBill(oldOrder) != null)
+            val canReuse = !deep && !sameMinute && !needsProof && row.occurredAt + 120_000L < now &&
+                oldOrder != null && (allowShortcut || dao.findByAlipayBill(oldOrder)?.let {
+                    !AlipayNoticeMatcher.needsLinkedProof(db, it)
+                } == true)
             if (native && !row.isCredit && row.amountCents > 0L && !canReuse) {
                 purchases[row.listKey] = row
             } else if (canReuse) {
@@ -95,7 +103,7 @@ internal class AlipayIncremental(
         val partial = labels.count(AlipayBillPageParser::isRowLabel) > page.rows.size
         val loading = labels.any { it.trim().trimEnd('.', '…') in LOAD_LABELS }
         val boundary = page.rows.any { it.occurredAt < floor }
-        shortcut = allowShortcut && !partial && !loading &&
+        shortcut = allowShortcut && pendingProof.isEmpty() && !partial && !loading &&
             read.values.windowed(HEAD_COUNT).any { it == previous }
         complete = boundary || atEnd || shortcut
         if (complete && purchases.isNotEmpty()) {

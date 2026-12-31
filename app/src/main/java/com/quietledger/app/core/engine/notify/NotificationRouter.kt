@@ -10,7 +10,7 @@ object NotificationRouter {
     fun routeAll(payload: NotificationPayload): List<NotifyEvent> {
         if (!PackageWhitelist.isAllowed(payload.packageName)) return emptyList()
         BankApp.forPackage(payload.packageName)?.let { return BankNotificationParser.parse(payload, it) }
-        if (PackageWhitelist.isCmb(payload.packageName)) return CmbParser.parse(payload) + CmbParser.parseCredits(payload) + CmbParser.parseRefunds(payload)
+        if (PackageWhitelist.isCmb(payload.packageName)) return CmbParser.parseAll(payload)
         if (payload.combinedText.isBlank()) return emptyList()
         if (payload.packageName == PackageWhitelist.JD_FINANCE) return listOfNotNull(JdFinanceParser.parse(payload))
         if (payload.packageName in PackageWhitelist.ECOMMERCE_PACKAGES) {

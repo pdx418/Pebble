@@ -94,6 +94,9 @@ object SingleSourceLedger {
                 rememberMerged(it.id)
                 return it
             }
+            if (!confirmedIndependent) {
+                AlipayNoticeMatcher.incomingWallet(db, notice, intent, rulesJson)?.let { return it.original }
+            }
             if (WalletNotificationGuard.holdIfNeeded(db, notice, intent)) return null
         }
         val alipay = intent.accountKey == "ALIPAY_BALANCE"
@@ -107,26 +110,26 @@ object SingleSourceLedger {
             if (refund == null && notice != null) db.transactionDao().addReview(notice.copy(resolved = true))
             return refund
         }
-        // 微信列表已按本分钟和账单指纹独立核对，不能用旧通知窗口再次认领同一银行卡扣款。
+        // 通知可能没有商户名。是否是充值根据已入账的银行卡转账判断，不靠支付宝通知的文字猜测。
+        val liveAlipay = alipay && notice != null
         if (!confirmedIndependent && !explicitWallet && (alipay || dedupHashOverride == null)) {
-            BankWalletMatcher.incomingWallet(db, intent, account.id, dedupHash, rulesJson)?.let {
+            BankWalletMatcher.incomingWallet(db, intent, account.id, dedupHash, rulesJson, transfersOnly = liveAlipay)?.let {
                 // 账单页把非空返回值视为新增，合并记录只回传给通知入口。
                 return if (notice != null) it.original else null
             }
         }
-        if (!confirmedIndependent && alipay && !explicitWallet && intent.type == TxType.EXPENSE) {
-            AlipayCmbCrossMerger.tryMergeAlipayIncomingInTx(
+        if (!confirmedIndependent && alipay && !explicitWallet && intent.kind == PaymentKind.PAYMENT) {
+            AlipayCmbCrossMerger.mergeAlipayInTx(
                 db = db,
                 amountCents = intent.amountCents,
                 occurredAt = intent.capturedAt,
                 incomingMerchant = intent.merchantRaw,
                 incomingRoleBit = intent.captureSource.role().bit,
                 rulesJson = rulesJson,
+                funding = AlipayFunding.detect(intent.payMethod),
+                transfersOnly = liveAlipay,
             )?.let { rememberMerged(it.id); return it }
-            if (notice != null && AlipayBillReview.holdBankConflict(db, notice)) {
-                db.transactionDao().addReview(notice.copy(resolved = true))
-                return null
-            }
+            if (notice != null && AlipayBillReview.holdBankConflict(db, notice)) return null
         }
         // 账单页按自己的序号指纹和配对逻辑补录，不进入通知核对队列。
         val signal = CaptureSignal(

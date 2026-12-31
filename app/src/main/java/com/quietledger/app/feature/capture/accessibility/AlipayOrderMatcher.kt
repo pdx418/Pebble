@@ -3,6 +3,7 @@ package com.quietledger.app.feature.capture.accessibility
 import com.quietledger.app.core.database.AppDatabase
 import com.quietledger.app.core.database.BankCardLookup
 import com.quietledger.app.core.database.entity.AccountEntity
+import com.quietledger.app.core.database.entity.SyncReviewEntity
 import com.quietledger.app.core.database.entity.TransactionEntity
 import com.quietledger.app.core.engine.campus.CampusTransferRules
 import com.quietledger.app.core.engine.cmb.CmbQueryParser
@@ -19,6 +20,8 @@ import com.quietledger.app.core.model.ReviewStatus
 import com.quietledger.app.core.model.TimeWindows
 import com.quietledger.app.core.model.TxType
 import com.quietledger.app.feature.capture.AlipayCmbCrossMerger
+import com.quietledger.app.feature.capture.AlipayNoticeMatcher
+import com.quietledger.app.feature.capture.BankNotificationLedger
 import com.quietledger.app.feature.capture.BankWalletMatcher
 import com.quietledger.app.feature.capture.CaptureSignal
 import com.quietledger.app.feature.capture.CmbNotificationGuard
@@ -43,7 +46,7 @@ internal object AlipayOrderMatcher {
     }
 
     /** 未知银行必须是用户已经添加的同名卡，不用默认卡、模糊名称或单独四位数猜账户。 */
-    private fun matchesCard(card: AccountEntity, method: AlipayFunding): Boolean {
+    fun matchesCard(card: AccountEntity, method: AlipayFunding): Boolean {
         if (method.kind != AlipayFunding.Kind.BANK || !BankCardLookup.isEnabledBankCard(card) ||
             method.last4.length != 4 || card.cardLast4 != method.last4 || method.bank.isBlank()) return false
         val bank = BankApp.forName(method.bank)
@@ -108,7 +111,7 @@ internal object AlipayOrderMatcher {
     /** 返回 null 表示存在歧义，保留到收件箱。已有订单只补缺失信息，未收到通知才补记到卡。 */
     suspend fun post(
         db: AppDatabase, session: UnifiedLedgerWriter.IngestSession, row: Row, wallet: Long,
-        rules: String, trace: SyncTrace, competingOrders: List<Row>,
+        rules: String, trace: SyncTrace, competingOrders: List<Row>, notice: SyncReviewEntity? = null,
     ): Posting? {
         val payment = row.payment ?: return null
         if (row.isCredit || row.amountCents <= 0L || row.occurredAt != payment.paidAt ||
@@ -130,9 +133,11 @@ internal object AlipayOrderMatcher {
         if (onCard.size + pending.size > 1) return null
         val existing = onCard.singleOrNull() ?: pending.singleOrNull()
         if (existing != null && competingOrders.any { other ->
+                val paidAt = other.payment?.paidAt ?: return@any false
                 other.billKey != row.billKey && matchesCard(card, other.funding) &&
-                    abs(requireNotNull(other.payment).paidAt - existing.occurredAt) <= WINDOW &&
-                    (sameShop(other, existing.merchantRaw) || weak(existing.merchantRaw))
+                    abs(paidAt - existing.occurredAt) <= WINDOW &&
+                    (sameShop(other, existing.merchantRaw) || weak(existing.merchantRaw) ||
+                        AlipayNoticeMatcher.supportsDetail(existing, notice, paidAt))
             }) return null
 
         val name = merchant(row)
@@ -146,7 +151,7 @@ internal object AlipayOrderMatcher {
         val target = accounts.singleOrNull { it.accountKey == destination && it.id != card.id }
         if (onCard.isNotEmpty()) {
             val tx = onCard.single()
-            if (!receiptMatches(db, tx, row)) return null
+            if (!AlipayNoticeMatcher.supportsDetail(tx, notice, at) && !receiptMatches(db, tx, row)) return null
             if (tx.type == TxType.TRANSFER && target != null && tx.targetAccountId != target.id) return null
             val editable = tx.reviewStatus != ReviewStatus.USER_CONFIRMED && tx.aaReceivableId == null &&
                 tx.effectiveAmountCents == tx.amountCents && dao.findRefundsOf(tx.id).isEmpty()
@@ -160,6 +165,14 @@ internal object AlipayOrderMatcher {
 
         // 未核实对方账户的还款、理财等不能误算消费。未使用旧校园账户的用户按普通消费处理。
         if (internal != null && target == null && destination != "NEU_CAMPUS" && internal !in generic) return null
+        // 通知先于详情被暂存时，不能绕过核对直接补扣银行卡。只让唯一的详情、扣款通知和钱包原单配对。
+        val minute = at / 60_000L * 60_000L
+        if (dao.bankReviewsAt(card.id, row.amountCents, false, minute, minute + 59_999L).any {
+                !it.resolved && (BankNotificationLedger.isAlipayConflict(it) || it.fundingHint == AlipayNoticeMatcher.CARD_REVIEW)
+            }) {
+            if (target != null) return null
+            return AlipayNoticeMatcher.matchHeldDebit(db, row, rules)?.let { Posting(it.id) }
+        }
         if (pending.isNotEmpty()) {
             val tx = pending.single()
             if (tx.type != TxType.EXPENSE || !tx.balanceApplied || tx.enrichmentState != EnrichmentState.RAW ||
@@ -214,13 +227,17 @@ internal object AlipayOrderMatcher {
     suspend fun pendingDebits(
         db: AppDatabase, card: Long, cents: Long, at: Long, name: String, channel: PayChannel?,
     ): List<NoticeMatch> {
-        if (channel == PayChannel.WECHAT) return emptyList()
+        if (channel == PayChannel.WECHAT || CmbQueryParser.paymentChannel(name) in
+            setOf(CmbQueryParser.Channel.WECHAT, CmbQueryParser.Channel.TENPAY, CmbQueryParser.Channel.OTHER)) return emptyList()
         val label = CmbQueryParser.merchant(name)
         return db.transactionDao().findByAmountWithin(cents, at - WINDOW, at + WINDOW).mapNotNull { tx ->
             if (tx.accountId != card || !compatible(tx) || !verifiedOrder(tx) ||
                 tx.mergedRolesMask and CaptureRole.BANK_NOTIFY.bit != 0) return@mapNotNull null
             val same = AlipayCmbCrossMerger.sameMerchant(tx.merchantRaw, label)
             val blank = weak(label) || weak(tx.merchantRaw)
+            // 详情已验证订单号、发卡行及尾号。银行名称和店铺简称不一致时，只接受本分钟的唯一普通付款。
+            if (tx.occurredAt / 60_000L == at / 60_000L && tx.paymentChannel == PayChannel.ALIPAY.name &&
+                BankWalletMatcher.canSettle(db, tx)) return@mapNotNull NoticeMatch(tx, true)
             if (!same && !blank && channel == null && !close(at, tx.occurredAt)) return@mapNotNull null
             NoticeMatch(tx, evidence(at, tx.occurredAt, channel, same, blank))
         }

@@ -45,8 +45,21 @@ data class NotificationNotice(
 fun assemblePayload(self: NotificationNotice, active: List<NotificationNotice>, postTime: Long): NotificationPayload {
     val others = active.filter { it.packageName == self.packageName &&
         GroupMergeRules.shouldMerge(self.groupKey, self.key, it.groupKey, it.key) }
-    // 每条 text 与每行 line 各算一条独立文本：拼串后 AMOUNT_REGEX 只会取到第一笔金额。
-    val texts = (self.lines + listOf(self.text) + others.flatMap { it.lines + listOf(it.text) })
-        .map(String::trim).filter(String::isNotEmpty).distinct()
+    val texts = if (PackageWhitelist.isCmb(self.packageName) || BankApp.forPackage(self.packageName) != null) {
+        // 正文可能是展开行的副本。只跨摘要与子通知消除相同展示副本，保留每份明细内部的重复次数。
+        val seen = mutableSetOf<Pair<String, Int>>()
+        (listOf(self) + others).flatMap { notice ->
+            val counts = mutableMapOf<String, Int>()
+            notice.lines.filter(String::isNotBlank).ifEmpty { listOf(notice.text) }
+                .map(String::trim).filter(String::isNotEmpty).filter { line ->
+                    val index = counts.getOrDefault(line, 0)
+                    counts[line] = index + 1
+                    seen.add(line to index)
+                }
+        }
+    } else {
+        (self.lines + listOf(self.text) + others.flatMap { it.lines + listOf(it.text) })
+            .map(String::trim).filter(String::isNotEmpty).distinct()
+    }
     return NotificationPayload(self.packageName, self.title, self.text, texts, postTime, self.groupKey)
 }

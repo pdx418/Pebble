@@ -80,7 +80,7 @@ object CmbCaptureCoordinator {
         } else null
         return UnifiedLedgerWriter.withIngestLock(db) {
             CmbNotificationGuard.recordInTx(db, account.id, event.amountCents, event.occurredAt,
-                event.merchantRaw, false, event.isRepayment, trace) { hash ->
+                event.merchantRaw, false, event.isRepayment, trace, event.noticeTime, event.channel) { hash ->
                 if (huabei != null) recordRepaymentTransferInTx(db, account.id, huabei.id, event, nowMillis, hash)
                 else recordInTx(db, account.id, event, rulesJson, nowMillis, hash)
             }
@@ -96,7 +96,7 @@ object CmbCaptureCoordinator {
         dedupHash: String,
     ): Outcome {
         val matched = matchSignal(db, event)
-        val channel = CmbQueryParser.paymentChannel(event.merchantRaw)
+        val channel = event.channel
         val wechat = channel == Channel.WECHAT || channel == Channel.TENPAY
         val merchant = if (wechat) CmbQueryParser.merchant(event.merchantRaw)
             else event.merchantRaw.ifBlank { matched?.hint.orEmpty() }
@@ -105,6 +105,17 @@ object CmbCaptureCoordinator {
             else campusTarget(db, merchant)
         val txType = if (campusAccount != null) TxType.TRANSFER else TxType.EXPENSE
         val targetAccountId = campusAccount?.id
+
+        if (txType == TxType.EXPENSE && (channel == Channel.ALIPAY || channel == Channel.UNKNOWN) &&
+            listOf("微信", "财付通", "財付通").none { merchant.trimStart().startsWith(it) }) {
+            val review = SyncReviewEntity(CmbNotificationGuard.debitKey(dedupHash), accountId, event.amountCents,
+                event.occurredAt, merchant, false, false, 0L)
+            AlipayNoticeMatcher.incomingCmb(db, review, channel, rulesJson)?.let { id ->
+                if (id == 0L) return Outcome(skippedReason = "支付宝付款待核对")
+                matched?.id?.let { db.pendingSignalDao().markConsumed(it) }
+                return Outcome(id, merchantFilled = true, deduplicated = true)
+            }
+        }
 
         // 未注明渠道的普通扣款也可能是微信支付。已知支付宝、其他渠道和内部转账不参与同分同额暂存。
         if (wechat || channel == Channel.UNKNOWN && txType == TxType.EXPENSE) {
@@ -115,7 +126,8 @@ object CmbCaptureCoordinator {
                 return if (id > 0) Outcome(id, deduplicated = true) else Outcome(skippedReason = "微信付款待核对")
             }
         }
-        if (channel == Channel.UNKNOWN || channel == Channel.ALIPAY) {
+        // 普通扣款已经按自然分钟核对，不能再走旧的两分钟窗口合并相邻消费。校园卡充值仍按转账核对。
+        if (txType == TxType.TRANSFER && (channel == Channel.UNKNOWN || channel == Channel.ALIPAY)) {
             AlipayCmbCrossMerger.tryMergeCmbIncomingInTx(
                 db = db,
                 cmbAccountId = accountId,
@@ -185,6 +197,9 @@ object CmbCaptureCoordinator {
         db.accountDao().applyBalanceDelta(accountId, -event.amountCents, event.occurredAt)
         if (txType == TxType.TRANSFER && targetAccountId != null) {
             db.accountDao().applyBalanceDelta(targetAccountId, event.amountCents, event.occurredAt)
+        }
+        if (txType == TxType.EXPENSE && (channel == Channel.ALIPAY || channel == Channel.UNKNOWN)) {
+            BankWalletMatcher.linkPendingAlipayOrder(db, id)
         }
         // 信号只在真正落库后消费，回滚时不会误吞。
         matched?.id?.let { db.pendingSignalDao().markConsumed(it) }
@@ -275,7 +290,7 @@ object CmbCaptureCoordinator {
         return UnifiedLedgerWriter.withIngestLock(db) {
             val merchant = event.merchantRaw
             CmbNotificationGuard.recordInTx(db, account.id, event.amountCents, event.occurredAt,
-                merchant, true, false, trace) { dedupHash ->
+                merchant, true, false, trace, event.noticeTime) { dedupHash ->
                 val verdict = if (rulesJson.isNotBlank()) {
                     runCatching {
                         LedgerCaptureBridge.parseRules(rulesJson)
@@ -313,20 +328,28 @@ object CmbCaptureCoordinator {
      * 招行退款 / 退货 / 冲正 → 按同卡原支出冲销：退款行不计收入、原支出净额扣减、卡余额加回。
      * 同一笔退款若京东金融 / 微信账单页也报了，由 [AccountRefundLedger] 的跨来源去重只冲一次。
      */
-    suspend fun recordRefund(db: AppDatabase, event: NotifyEvent.CmbRefund): AccountRefundLedger.Result {
+    suspend fun recordRefund(db: AppDatabase, event: NotifyEvent.CmbRefund): AccountRefundLedger.Result =
+        recordRefund(db, event, CmbNotificationGuard.Trace())
+
+    internal suspend fun recordRefund(
+        db: AppDatabase, event: NotifyEvent.CmbRefund, trace: CmbNotificationGuard.Trace,
+    ): AccountRefundLedger.Result {
         val account = BankCardLookup.resolveCmb(db.accountDao().getAll(), event.cardLast4)
             ?: return AccountRefundLedger.Result.Unmatched("尾号 ${event.cardLast4} 无对应启用账户")
         val title = if (event.merchantRaw.isBlank()) "招行退款" else "${event.merchantRaw}-退款"
         return UnifiedLedgerWriter.withIngestLock(db) {
-            AccountRefundLedger.recordInTx(
-                db,
-                AccountRefundLedger.Request(
-                    accountId = account.id, amountCents = event.amountCents, occurredAt = event.occurredAt,
-                    title = title, merchantHint = event.merchantRaw,
-                    dedupHash = DedupHash.txHash(event.occurredAt, event.amountCents, "${title}#招行退款"),
-                    captureSource = CaptureSource.CMB_APP_NOTIF, packageName = event.packageName,
-                ),
+            val time = event.noticeTime
+            val token = if (time == null) DedupHash.txHash(event.occurredAt, event.amountCents, "${title}#招行退款")
+                else DedupHash.sha256Hex("cmb-refund", account.id.toString(), event.amountCents.toString(),
+                    trace.identity ?: TimedBankNotice.identity(time))
+            val request = AccountRefundLedger.Request(
+                accountId = account.id, amountCents = event.amountCents, occurredAt = event.occurredAt,
+                title = title, merchantHint = event.merchantRaw, dedupHash = token,
+                captureSource = CaptureSource.CMB_APP_NOTIF, packageName = event.packageName,
             )
+            if (time == null) AccountRefundLedger.recordInTx(db, request)
+            else TimedBankNotice(time, account.id, Channel.UNKNOWN)
+                .refundInTx(db, LedgerCaptureBridge.EVENT_CMB_REFUND, request, trace.id)
         }
     }
 

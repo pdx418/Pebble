@@ -21,6 +21,8 @@ import com.quietledger.app.core.model.ReviewStatus
 import com.quietledger.app.core.model.TimeWindows
 import com.quietledger.app.core.model.TxType
 import com.quietledger.app.feature.capture.AlipayCmbCrossMerger
+import com.quietledger.app.feature.capture.AlipayNoticeMatcher
+import com.quietledger.app.feature.capture.BankWalletMatcher
 import com.quietledger.app.feature.capture.CaptureSignal
 import com.quietledger.app.feature.capture.LedgerCaptureBridge
 import com.quietledger.app.feature.capture.UnifiedLedgerWriter
@@ -130,8 +132,17 @@ object AlipayBillWriter {
                 }
 
                 val key = row.billKey
+                suspend fun settleKnownCard(known: TransactionEntity) {
+                    val method = row.payment?.funding
+                    if (method?.kind == Kind.BANK && method.bank.isNotBlank() && method.last4.isNotBlank() &&
+                        known.amountCents == row.amountCents && AlipayNoticeMatcher.needsLinkedProof(db, known) &&
+                        db.accountDao().getEnabled().singleOrNull { AlipayOrderMatcher.matchesCard(it, method) }?.id == known.accountId) {
+                        AlipayNoticeMatcher.settleVerifiedCard(db, known.id, row.merchantRaw, rulesJson)
+                    }
+                }
                 val known = dao.findByAlipayBill(key)
                 if (known != null) {
+                    settleKnownCard(known)
                     decision("known", known.id)
                     matchedOrInsertedIds += known.id
                     skipped++
@@ -144,6 +155,7 @@ object AlipayBillWriter {
                     val oldReview = dao.review(row.listKey)
                     if (original != null) {
                         check(dao.identifyAlipayOrder(original.id, row.listKey, key) == 1)
+                        settleKnownCard(original.copy(alipayBillKey = key))
                         matchedOrInsertedIds += original.id
                         decision("identified", original.id)
                         skipped++
@@ -158,7 +170,10 @@ object AlipayBillWriter {
                         dao.reopenOrphanedReview(row.listKey, account.id)
                     }
                     if (oldReview != null) {
-                        check(dao.identifyAlipayReview(row.listKey, key, row.funding.hint, row.occurredAt) == 1)
+                        // 订单号和付款方式可能分两次读到。先保留自动核实状态，交给下方完整证据决定。
+                        val hint = if (oldReview.fundingHint == SyncReviewEntity.AUTO_ALIPAY)
+                            SyncReviewEntity.AUTO_ALIPAY else row.funding.hint
+                        check(dao.identifyAlipayReview(row.listKey, key, hint, row.occurredAt) == 1)
                     }
                 }
                 val review = dao.review(key)
@@ -169,10 +184,13 @@ object AlipayBillWriter {
                 }
                 if (review?.resolved == true) dao.reopenOrphanedReview(key, account.id)
                 val bankNotice = if (row.isCredit) null else AlipayBillReview.noticeFor(
-                    db, account.id, row.amountCents, listed.occurredAt, row.merchantRaw,
+                    db, account.id, row.amountCents, row.occurredAt, row.merchantRaw,
                 )
                 suspend fun link(id: Long, reason: String) {
                     check(dao.linkAlipayBill(id, key) == 1) { "支付宝原单已关联其他流水" }
+                    if (!row.isCredit && row.payment?.funding?.kind == Kind.WALLET) {
+                        BankWalletMatcher.settlePurchase(db, id)
+                    }
                     if (reason != "insert") linked++
                     matchedOrInsertedIds += id
                     if (review != null) dao.resolveReview(key, id)
@@ -187,11 +205,21 @@ object AlipayBillWriter {
                 }
                 val funding = row.funding
                 val direction = if (row.isCredit) TxType.INCOME else TxType.EXPENSE
+                if ((review == null || review.fundingHint == SyncReviewEntity.AUTO_ALIPAY) &&
+                    !isBalanceRecharge(row.merchantRaw) && AlipayNoticeMatcher.waitingForMethod(db, row)) {
+                    dao.addReview(SyncReviewEntity(key, account.id, row.amountCents, row.occurredAt,
+                        row.merchantRaw, false, false, 0L, fundingHint = SyncReviewEntity.AUTO_ALIPAY))
+                    skipped++
+                    decision("await_method")
+                    continue
+                }
+                if (review?.fundingHint == SyncReviewEntity.AUTO_ALIPAY) dao.requireManualReview(key, funding.hint)
                 if (row.payment != null && funding.kind == Kind.BANK && !isBalanceRecharge(row.merchantRaw)) {
                     val posting = AlipayOrderMatcher.post(db, this, row, account.id, rulesJson, audit,
-                        cardOrders[row.amountCents].orEmpty())
+                        cardOrders[row.amountCents].orEmpty(), bankNotice)
                     if (posting != null) {
                         link(posting.id, if (posting.inserted) "insert" else "order_bank")
+                        AlipayNoticeMatcher.settleVerifiedCard(db, posting.id, row.merchantRaw, rulesJson, bankNotice)
                         if (posting.inserted) {
                             inserted++
                             continue
@@ -293,7 +321,11 @@ object AlipayBillWriter {
                     skipped++
                     continue
                 }
-                if (!row.isCredit && candidates.isEmpty() && !wallet) {
+                // 两端通知只做暂时配对。列表没写付款方式时，不能用同名商户抢先绑定，遮住后来的余额凭证。
+                val pairedNotice = nearby.any { it.alipayBillKey == null && it.reviewStatus != ReviewStatus.IGNORED &&
+                    AlipayNoticeMatcher.isPaired(it) &&
+                    it.occurredAt / 60_000 == row.occurredAt / 60_000 }
+                if (!row.isCredit && candidates.isEmpty() && !wallet && !pairedNotice) {
                     val bank = AlipayCmbCrossMerger.tryMergeAlipayIncomingInTx(
                         db, row.amountCents, row.occurredAt, row.merchantRaw,
                         CaptureRole.PAYMENT_NOTIFY.bit, rulesJson, funding,
@@ -305,7 +337,10 @@ object AlipayBillWriter {
                     }
                 }
                 // 账单列表不是余额明细。未知、花呗、银行卡、组合支付都不能默扣钱包。
-                if (!wallet || candidates.isNotEmpty() || (recharge && !standaloneRecharge) || review != null) {
+                // 未确认的列表占位若已补到真实余额付款凭证，可以补记独立消费。已忽略或手工处理的记录在上方拦截。
+                val walletProof = row.payment != null && funding.kind == Kind.WALLET && !row.isCredit
+                if (!wallet || candidates.isNotEmpty() || (recharge && !standaloneRecharge) ||
+                    (review != null && !walletProof)) {
                     dao.addReview(SyncReviewEntity(key, account.id, row.amountCents, row.occurredAt,
                         row.merchantRaw, row.isCredit, false, 0L, fundingHint = funding.hint))
                     // 用正式流水替代同笔临时核对卡，原通知令牌保留以拦截重放。

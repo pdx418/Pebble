@@ -34,17 +34,20 @@ internal class BankNotificationCapture {
         for (event in events) {
             val identity = DedupHash.sha256Hex(snapshotKey, event.cardLast4.orEmpty(), event.kind.name,
                 event.amountCents.toString())
-            val row = DedupHash.sha256Hex(identity, event.merchantRaw, event.channel?.name.orEmpty())
+            val row = DedupHash.sha256Hex(identity, event.merchantRaw, event.channel?.name.orEmpty()) +
+                event.noticeTime?.bodyHash.orEmpty()
             val occurrence = counts.getOrDefault(row, 0)
             counts[row] = occurrence + 1
             val fingerprint = "$row/$occurrence"
             current += fingerprint
             if (key.isNotEmpty() && events.size > 1 && fingerprint in previous) continue
-            // 单条刷新和文案变化沿用原身份。折叠行按内容与出现次数区分，不能用展示次序。
-            val discriminator = if (events.size == 1) identity else fingerprint
+            // 旧版单条只有系统身份。带时间的明细还需区分同一系统键下不同交易秒数或订单。
+            val discriminator = if (events.size == 1 && event.noticeTime == null) identity else fingerprint
             val token = DedupHash.sha256Hex("bank", discriminator, at.toString())
+            val legacy = if (events.size == 1 && event.noticeTime != null)
+                DedupHash.sha256Hex("bank", identity, at.toString()) else null
             try {
-                results += BankNotificationLedger.record(db, event, token)
+                results += BankNotificationLedger.record(db, event, token, legacy)
             } catch (error: android.database.SQLException) {
                 IngestFailures.record(IngestFailures.Item(bank.label + "通知", event.occurredAt, event.amountCents), error)
                 // 批内其他独立流水仍可入账。整个快照不推进，重送时由持久化身份拦截已成功的行。

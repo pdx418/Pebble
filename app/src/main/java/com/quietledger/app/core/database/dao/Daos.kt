@@ -106,14 +106,15 @@ interface AccountDao {
     @Query("""UPDATE transactions SET payment_channel='ALIPAY_CALIBRATED'
         WHERE account_id=:id AND type='EXPENSE' AND payment_channel='' AND alipay_bill_key IS NULL
         AND enrichment_state='RAW' AND (merged_roles_mask & :notificationRole) != 0
-        AND review_status NOT IN ('IGNORED','USER_CONFIRMED') AND balance_applied=1""")
-    suspend fun markCalibratedAlipayNotices(id: Long, notificationRole: Int)
+        AND occurred_at<=:updatedAt AND review_status NOT IN ('IGNORED','USER_CONFIRMED') AND balance_applied=1
+        AND aa_receivable_id IS NULL AND refund_of_tx_id IS NULL AND category_id!='social_transfer'""")
+    suspend fun markCalibratedAlipayNotices(id: Long, updatedAt: Long, notificationRole: Int)
 
     @androidx.room.Transaction
     suspend fun updateBalance(id: Long, balanceCents: Long?, updatedAt: Long) {
         when (findById(id)?.accountKey) {
             "WECHAT_BALANCE" -> markCalibratedWechatBills(id)
-            "ALIPAY_BALANCE" -> markCalibratedAlipayNotices(id,
+            "ALIPAY_BALANCE" -> markCalibratedAlipayNotices(id, updatedAt,
                 com.quietledger.app.core.engine.fusion.CaptureRole.PAYMENT_NOTIFY.bit)
         }
         setBalanceValue(id, balanceCents, updatedAt)
@@ -146,6 +147,10 @@ interface AccountDao {
     @Query("SELECT COUNT(*) FROM categories")
     suspend fun countCategories(): Int
 }
+
+private const val AUTO_HINTS = "('${SyncReviewEntity.AUTO_WECHAT}', '${SyncReviewEntity.AUTO_ALIPAY}')"
+private const val INBOX_REVIEWS = "SELECT * FROM sync_reviews WHERE resolved=0 AND funding_hint NOT IN $AUTO_HINTS ORDER BY occurred_at DESC"
+
 /** SPEC §6 `transactions`。`dedupHash` 唯一索引是幂等的最后一道闸。 */
 @Dao
 interface TransactionDao {
@@ -181,11 +186,17 @@ interface TransactionDao {
     @Query("SELECT * FROM sync_reviews WHERE dedup_hash=:hash")
     suspend fun review(hash: String): SyncReviewEntity?
 
-    @Query("SELECT * FROM sync_reviews WHERE resolved=0 ORDER BY occurred_at DESC")
+    @Query(INBOX_REVIEWS)
     fun observeReviews(): Flow<List<SyncReviewEntity>>
 
-    @Query("SELECT * FROM sync_reviews WHERE resolved=0 ORDER BY occurred_at DESC")
+    @Query(INBOX_REVIEWS)
     suspend fun reviews(): List<SyncReviewEntity>
+
+    @Query("SELECT * FROM sync_reviews WHERE resolved=0 ORDER BY occurred_at DESC")
+    suspend fun unresolvedIncludingAutomatic(): List<SyncReviewEntity>
+
+    @Query("UPDATE sync_reviews SET funding_hint=:hint WHERE dedup_hash=:hash AND resolved=0 AND funding_hint IN $AUTO_HINTS")
+    suspend fun requireManualReview(hash: String, hint: String)
 
     @Query("""SELECT * FROM sync_reviews WHERE account_id=:account AND amount_cents=:amount
         AND is_credit=:credit AND occurred_at BETWEEN :start AND :end""")

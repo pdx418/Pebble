@@ -10,6 +10,7 @@ import com.quietledger.app.core.engine.payment.AlipayBillPageParser
 import com.quietledger.app.core.engine.payment.AlipayPayment
 import com.quietledger.app.core.database.entity.RawCaptureEventEntity
 import com.quietledger.app.core.model.CaptureSource
+import com.quietledger.app.core.model.ReviewStatus
 import com.quietledger.app.core.model.TxType
 import com.quietledger.app.core.engine.payment.PayChannel
 import com.quietledger.app.core.engine.payment.PaymentIntent
@@ -116,7 +117,8 @@ class AlipayBillWriterTest {
         val verified = identified(row)
         assertEquals(1, AlipayBillWriter.write(db, listOf(verified), rulesJson).linked)
         assertTrue(db.transactionDao().reviews().isEmpty())
-        assertEquals(manual.copy(alipayBillKey = verified.billKey), db.transactionDao().findById(original.id))
+        assertEquals(manual.copy(alipayBillKey = verified.billKey,
+            reviewStatus = ReviewStatus.AUTO_CONFIRMED), db.transactionDao().findById(original.id))
         db.transactionDao().purgeResolvedReviews(pageAt + 1)
         val renamed = verified.copy(merchantRaw = "新文案", dedupHash = "different-position")
         assertEquals(0, AlipayBillWriter.write(db, listOf(renamed), rulesJson).linked)
@@ -141,7 +143,8 @@ class AlipayBillWriterTest {
         db.rawCaptureEventDao().insert(event)
         assertEquals(1, AlipayBillWriter.write(db, listOf(wrong, correct), rulesJson).linked)
         assertEquals(wrong.billKey, db.transactionDao().reviews().single().dedupHash)
-        assertEquals(tx.copy(alipayBillKey = correct.billKey), db.transactionDao().findById(tx.id))
+        assertEquals(tx.copy(alipayBillKey = correct.billKey,
+            reviewStatus = ReviewStatus.AUTO_CONFIRMED), db.transactionDao().findById(tx.id))
         assertEquals(8_800L, db.accountDao().findById(bank)!!.balanceCents)
         assertEquals(10_000L, db.accountDao().findById(wallet)!!.balanceCents)
     }
@@ -654,9 +657,13 @@ class AlipayBillWriterTest {
         assertEquals(10000L, db.accountDao().findById(wallet)!!.balanceCents)
         assertEquals(8800L, db.accountDao().findById(bank)!!.balanceCents)
         assertEquals(1, db.transactionDao().count())
-        assertEquals(1, db.transactionDao().reviews().size)
+        assertTrue(db.transactionDao().reviews().isEmpty())
         repeat(2) { AlipayBillWriter.write(db, listOf(row), rulesJson) }
-        assertEquals(1, db.transactionDao().reviews().size)
+        assertTrue(db.transactionDao().reviews().isEmpty())
+        assertEquals(row.billKey, db.transactionDao().unresolvedIncludingAutomatic().single().dedupHash)
+        // 旧版遗留的人工核对卡仍可指定原单，重放不能再扣款。
+        db.transactionDao().requireManualReview(row.billKey, "未显示付款方式")
+        assertEquals(row.billKey, db.transactionDao().reviews().single().dedupHash)
         val original = db.transactionDao().findBetween(0, pageAt).single()
         assertTrue(AlipayBillReview.resolve(db, row.billKey, mergeId = original.id))
         SingleSourceLedger.recordIntent(db, notice, rulesJson)
@@ -717,7 +724,11 @@ class AlipayBillWriterTest {
         val notice = PaymentIntent(PayChannel.ALIPAY, PaymentKind.PAYMENT, row.amountCents, row.merchantRaw,
             "", row.occurredAt + 15_000, PackageWhitelist.ALIPAY)
         SingleSourceLedger.recordIntent(db, notice, rulesJson)
+        assertTrue(db.transactionDao().reviews().isEmpty())
+        val huabei = identified(row, method = "花呗", seconds = 15)
+        assertEquals(1, AlipayBillWriter.write(db, listOf(huabei), rulesJson).held)
         val key = db.transactionDao().reviews().single().dedupHash
+        assertEquals(huabei.billKey, key)
         assertTrue(AlipayBillReview.resolve(db, key, accountId = debt))
         assertEquals(4200L, db.accountDao().findById(debt)!!.balanceCents)
         TxRemovalLedger.remove(db, db.transactionDao().findByAlipayBill(key)!!.id)

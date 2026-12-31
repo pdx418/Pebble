@@ -729,13 +729,15 @@ class WeChatCmbReconciliationTest {
         assertEquals(10000L, balance(card))
     }
 
-    @Test fun tenpayWithoutMerchantOrWechatMarkerDoesNotChooseAWallet() = runBlocking {
+    @Test fun tenpayWithoutMerchantWaitsForWechatProofAndDoesNotChargeWallet() = runBlocking {
         cardNotice("财付通")
         repeat(2) { wallet() }
         val tx = rows().single()
         assertEquals(card, tx.accountId)
         assertNull(tx.wechatBillKey)
-        assertEquals(1, dao.reviews().size)
+        assertTrue(dao.reviews().isEmpty())
+        assertEquals(1, dao.unresolvedIncludingAutomatic().size)
+        assertEquals(page(), WeChatCmbMatcher.pendingRows(db, page()))
         assertEquals(10000L, balance(wx))
         assertEquals(8812L, balance(card))
     }
@@ -787,11 +789,42 @@ class WeChatCmbReconciliationTest {
         assertEquals(10000L, balance(wx))
     }
 
+    @Test fun bareCmbDebitPairedToWechatCannotAlsoAbsorbAlipayWhenBankArrivesFirst() = runBlocking {
+        smallCard()
+        smallPage()
+        assertSecondWalletIsSeparate()
+    }
+
+    @Test fun bareCmbDebitPairedToWechatCannotAlsoAbsorbAlipayWhenWechatArrivesFirst() = runBlocking {
+        smallNotice()
+        smallCard()
+        assertSecondWalletIsSeparate()
+    }
+
+    private suspend fun assertSecondWalletIsSeparate() {
+        checkSmallCardOnly()
+        val ali = accounts.findByAccountKey(PayChannel.ALIPAY.accountKey)!!
+        accounts.setEnabled(ali.id, true)
+        accounts.updateBalance(ali.id, 10000L, at)
+        LedgerCaptureBridge.persistPaymentInto(db, PaymentIntent(PayChannel.ALIPAY, PaymentKind.PAYMENT,
+            70L, "另一家文具店", "", at + 30_000L, PackageWhitelist.ALIPAY), "ali-other")
+        assertEquals(2, dao.count())
+        assertEquals(9930L, balance(ali.id))
+        smallSync()
+        assertEquals(0, smallProof())
+        assertEquals(card, dao.findByWechatBill(smallBill().dedupHash)!!.accountId)
+        assertEquals(9930L, balance(card))
+        assertEquals(10000L, balance(wx))
+        assertTrue(dao.reviews().isEmpty())
+    }
+
     @Test fun smallCardFirstThenRepeatedSuccessPagesWaitForRealMethod() = runBlocking {
         smallCard()
         repeat(2) { smallPage(20 + it) }
         checkSmallCardOnly()
+        assertTrue(dao.findByReviewStatus(ReviewStatus.PENDING).isEmpty())
         repeat(2) { smallSync() }
+        assertSmallDetailQueuedSilently()
         assertEquals(listOf(smallBill()), WeChatCmbMatcher.pendingRows(db, listOf(smallBill()) + page()))
         checkSmallCardOnly()
         assertEquals(0, smallProof())
@@ -807,6 +840,7 @@ class WeChatCmbReconciliationTest {
         assertEquals(9930L, balance(wx))
         repeat(2) { smallCard(prefix + "测试商贸有限公司") }
         checkSmallCardOnly()
+        assertTrue(dao.findByReviewStatus(ReviewStatus.PENDING).isEmpty())
         assertEquals(id, rows().single().id)
         smallSync()
         assertEquals(listOf(smallBill()), WeChatCmbMatcher.pendingRows(db, listOf(smallBill())))
@@ -954,8 +988,11 @@ class WeChatCmbReconciliationTest {
             assertEquals(listOf(row), WeChatCmbMatcher.pendingRows(db, listOf(row)))
             checkSmallCardOnly()
         }
+        assertSmallDetailQueuedSilently()
         assertEquals(1, smallProof("零钱通"))
         smallSync()
+        assertTrue(dao.findByReviewStatus(ReviewStatus.PENDING).isEmpty())
+        assertTrue(dao.reviews().isEmpty())
         assertEquals(2, dao.count())
         assertEquals(9930L, balance(wx))
     }
@@ -1098,7 +1135,8 @@ class WeChatCmbReconciliationTest {
             assertTrue(actions.isEmpty())
             cardNotice("财付通-$shop")
             WeChatAccessibilityCoordinator.handleBillRows(db, sorted, now)
-            assertEquals(count, dao.reviews().size)
+            assertEquals(count, dao.unresolvedIncludingAutomatic().size)
+            assertEquals(if (count == 1) 0 else count, dao.reviews().size)
             val result = reader.check(db, labels, now, service) { !startCancelled }
             assertFalse(reader.busy)
             assertTrue(shadow.gesturesDispatched.isEmpty())
@@ -1107,13 +1145,15 @@ class WeChatCmbReconciliationTest {
                     assertFalse(result.onList)
                     assertEquals(if (leave) 1 else 0, actions.size)
                     assertTrue(shadow.globalActionsPerformed.isEmpty())
-                    assertEquals(count, dao.reviews().size)
+                    assertEquals(count, dao.unresolvedIncludingAutomatic().size)
+                    assertEquals(if (count == 1) 0 else count, dao.reviews().size)
                 }
                 else -> {
                     assertTrue(result.onList)
                     assertEquals(List(minOf(count, 4)) { AccessibilityNodeInfo.ACTION_CLICK }, actions)
                     assertEquals(List(actions.size) { AccessibilityService.GLOBAL_ACTION_BACK }, shadow.globalActionsPerformed)
                     // 所有模拟详情都使用同一单号，不能认领两次。
+                    assertEquals(count - 1, dao.unresolvedIncludingAutomatic().size)
                     assertEquals(count - 1, dao.reviews().size)
                     assertEquals(10000L, balance(wx))
                     assertEquals(8812L, balance(card))
@@ -1189,6 +1229,13 @@ class WeChatCmbReconciliationTest {
     @Test fun leavingWechatNeverTriggersBackInAnotherApp() = visitAmbiguousRows(1, leave = true)
     @Test fun cancelledSyncNeverClicksOrBacksOut() = visitAmbiguousRows(1, startCancelled = true)
 
+    private suspend fun assertSmallDetailQueuedSilently() {
+        assertEquals(1, dao.unresolvedIncludingAutomatic().size)
+        assertTrue(dao.reviews().isEmpty())
+        assertEquals(listOf(smallBill()), WeChatCmbMatcher.pendingRows(db, listOf(smallBill())))
+        assertNull(dao.findByWechatBill(smallBill().dedupHash))
+    }
+
     private suspend fun visitSmallDetail(
         content: List<String>,
         afterBack: List<String>? = listOf("支出￥0.70", smallLabel),
@@ -1202,7 +1249,7 @@ class WeChatCmbReconciliationTest {
             val list = screen(labels) { shadow.setRootInActiveWindow(screen(content)) }
             smallCard()
             smallSync()
-            assertEquals(1, dao.reviews().size)
+            assertSmallDetailQueuedSilently()
             shadow.setRootInActiveWindow(list)
             var polls = 0
             val reader = WeChatDetailReader {
@@ -1223,7 +1270,7 @@ class WeChatCmbReconciliationTest {
         val (result, actions) = visitSmallDetail(smallReceipt().map { if (it == shop) "另一家店" else it })
         assertEquals(WeChatDetailReader.Route.LEFT, result.route)
         assertTrue(actions.isEmpty())
-        assertEquals(1, dao.reviews().size)
+        assertSmallDetailQueuedSilently()
         checkSmallCardOnly()
     }
 
@@ -1231,7 +1278,7 @@ class WeChatCmbReconciliationTest {
         val (result, actions) = visitSmallDetail(smallReceipt().map { it.replace("12:20:20", "12:21:20") })
         assertEquals(WeChatDetailReader.Route.LEFT, result.route)
         assertTrue(actions.isEmpty())
-        assertEquals(1, dao.reviews().size)
+        assertSmallDetailQueuedSilently()
         checkSmallCardOnly()
     }
 
@@ -1245,7 +1292,7 @@ class WeChatCmbReconciliationTest {
         assertTrue(result.onList)
         assertEquals(listOf(AccessibilityService.GLOBAL_ACTION_BACK), actions)
         assertNull(dao.findByWechatBill(smallBill().dedupHash))
-        assertEquals(1, dao.reviews().size)
+        assertSmallDetailQueuedSilently()
         checkSmallCardOnly()
     }
 
@@ -1254,7 +1301,7 @@ class WeChatCmbReconciliationTest {
         assertEquals(listOf(AccessibilityService.GLOBAL_ACTION_BACK), actions)
         assertTrue(result.onList)
         assertNull(dao.findByWechatBill(smallBill().dedupHash))
-        assertEquals(1, dao.reviews().size)
+        assertSmallDetailQueuedSilently()
         checkSmallCardOnly()
     }
 
@@ -1262,7 +1309,7 @@ class WeChatCmbReconciliationTest {
         val (result, actions) = visitSmallDetail(listOf("賬單詳情", "載入中"))
         assertEquals(WeChatDetailReader.Route.FINISH, result.route)
         assertTrue(actions.isEmpty())
-        assertEquals(1, dao.reviews().size)
+        assertSmallDetailQueuedSilently()
         checkSmallCardOnly()
     }
 
@@ -1270,7 +1317,7 @@ class WeChatCmbReconciliationTest {
         val (result, actions) = visitSmallDetail(listOf("微信", "通讯录", "发现", "我"))
         assertEquals(WeChatDetailReader.Route.LEFT, result.route)
         assertTrue(actions.isEmpty())
-        assertEquals(1, dao.reviews().size)
+        assertSmallDetailQueuedSilently()
     }
 
     @Test fun verifiedDetailSurvivesPartialReloadAfterBack() = runBlocking {
@@ -1296,7 +1343,7 @@ class WeChatCmbReconciliationTest {
         val id = rows().single().id
         dao.updateReviewStatus(id, ReviewStatus.PENDING)
         smallSync()
-        assertEquals(1, dao.reviews().size)
+        assertSmallDetailQueuedSilently()
         assertEquals(0, smallProof("招商银行储蓄卡(5678)"))
         assertEquals(ReviewStatus.PENDING, dao.findById(id)!!.reviewStatus)
         assertEquals(1, dao.reviews().size)
@@ -1339,6 +1386,8 @@ class WeChatCmbReconciliationTest {
     @Test fun ignoredDetailIsNeverReportedAsWaitingOrOpenedAgain() = runBlocking {
         smallCard()
         smallSync()
+        assertSmallDetailQueuedSilently()
+        assertEquals(0, smallProof("招商银行储蓄卡(4321)"))
         assertTrue(CmbBillWriter.ignoreBankReview(db, dao.reviews().single().dedupHash))
         repeat(2) {
             assertEquals("微信付款已忽略", smallSync().single().reason)
@@ -1389,7 +1438,7 @@ class WeChatCmbReconciliationTest {
             if (switchApps) {
                 assertTrue(shadow.globalActionsPerformed.isEmpty())
                 assertNull(launch)
-                assertEquals(1, dao.reviews().size)
+                assertSmallDetailQueuedSilently()
             } else {
                 assertEquals(listOf(AccessibilityService.GLOBAL_ACTION_BACK), shadow.globalActionsPerformed)
                 assertEquals(context.packageName, launch?.component?.packageName)
@@ -1437,7 +1486,7 @@ class WeChatCmbReconciliationTest {
         }
         assertTrue(result.onList)
         assertTrue(actions.isEmpty())
-        assertEquals(1, dao.reviews().size)
+        assertSmallDetailQueuedSilently()
     }
 
     @Test fun switchingAppsWhileAnIncompleteDetailLoadsPreventsBackAndLink() = runBlocking {
@@ -1450,7 +1499,7 @@ class WeChatCmbReconciliationTest {
         }
         assertFalse(result.onList)
         assertTrue(actions.isEmpty())
-        assertEquals(1, dao.reviews().size)
+        assertSmallDetailQueuedSilently()
         checkSmallCardOnly()
     }
 
@@ -1470,7 +1519,7 @@ class WeChatCmbReconciliationTest {
         val (result, actions) = visitSmallDetail(chat + smallReceipt())
         assertEquals(WeChatDetailReader.Route.LEFT, result.route)
         assertTrue(actions.isEmpty())
-        assertEquals(1, dao.reviews().size)
+        assertSmallDetailQueuedSilently()
         assertNull(dao.findByWechatBill(smallBill().dedupHash))
     }
 
@@ -1515,7 +1564,7 @@ class WeChatCmbReconciliationTest {
         assertNull(WeChatPaymentDetail.parse(smallReceipt(), row.copy(refunded = true)))
         val proof = requireNotNull(WeChatPaymentDetail.parse(smallReceipt(), other))
         assertEquals(0, WeChatCmbMatcher.confirmDetail(db, row, proof))
-        assertEquals(1, dao.reviews().size)
+        assertSmallDetailQueuedSilently()
         assertNull(dao.findByWechatBill(row.dedupHash))
     }
 

@@ -31,6 +31,25 @@ internal object BankWalletMatcher {
     data class Candidate(val tx: TransactionEntity, val confident: Boolean, val wechatNotice: Boolean = false)
     data class Decision(val original: TransactionEntity?)
 
+    suspend fun canSettle(db: AppDatabase, tx: TransactionEntity): Boolean =
+        tx.type == TxType.EXPENSE && tx.refundOfTxId == null && tx.reviewStatus != ReviewStatus.IGNORED &&
+            tx.categoryId != PaymentIntent.SOCIAL_TRANSFER && tx.syncKind in setOf("", "NEW", "MERCHANT") &&
+            WeChatCmbMatcher.canMove(db, tx)
+
+    /** 已成功配对或由详情证实的普通支出可以没有分类。只收起这一笔的分类待办。 */
+    suspend fun settlePurchase(
+        db: AppDatabase, id: Long, merchant: String = "", rules: String = LedgerCaptureBridge.rulesJson,
+    ) {
+        val dao = db.transactionDao()
+        val tx = dao.findById(id) ?: return
+        if (!canSettle(db, tx)) return
+        val fill = AlipayCmbCrossMerger.isPlaceholderMerchant(tx.merchantRaw) &&
+            !AlipayCmbCrossMerger.isPlaceholderMerchant(merchant)
+        if (fill) SingleSourceLedger.fillPlaceholderInTx(db, tx, merchant, rules)
+        // 补商户时可能重新分类为未分类。同步确认的是支付账户，不要求商户先命中分类规则。
+        if (tx.reviewStatus == ReviewStatus.PENDING || fill) dao.updateReviewStatus(id, ReviewStatus.AUTO_CONFIRMED)
+    }
+
     suspend fun rememberWallet(db: AppDatabase, tx: TransactionEntity, intent: PaymentIntent) {
         if (intent.channel != PayChannel.WECHAT || intent.kind != PaymentKind.PAYMENT) return
         if (tx.cmbBillKey == null) db.transactionDao().linkPayment(tx.id, WeChatCmbMatcher.BALANCE)
@@ -77,6 +96,11 @@ internal object BankWalletMatcher {
         return wechat + db.transactionDao().findByAmountWithin(event.amountCents, from, to).mapNotNull { tx ->
             val wallet = wallets[tx.accountId] ?: return@mapNotNull null
             if (wallet == PayChannel.WECHAT && purchase) return@mapNotNull null
+            if (purchase && wallet == PayChannel.ALIPAY && tx.mergedRolesMask and CaptureRole.PAYMENT_NOTIFY.bit != 0) {
+                if (!AlipayNoticeMatcher.isWalletNotice(tx) || tx.occurredAt / 60_000 != event.occurredAt / 60_000)
+                    return@mapNotNull null
+                return@mapNotNull Candidate(tx, WeChatCmbMatcher.canMove(db, tx))
+            }
             if (tx.type != TxType.EXPENSE || tx.paymentChannel == WeChatCmbMatcher.BALANCE || tx.alipayBillKey != null ||
                 tx.mergedRolesMask and roles == 0 || tx.mergedRolesMask and CaptureRole.BANK_NOTIFY.bit != 0 ||
                 tx.categoryId == PaymentIntent.SOCIAL_TRANSFER) return@mapNotNull null
@@ -88,37 +112,50 @@ internal object BankWalletMatcher {
     /** 保留原交易 ID、付款侧指纹及预算。只退回此前实际扣过的钱包余额，银行卡扣一次。 */
     suspend fun moveToCard(db: AppDatabase, tx: TransactionEntity, card: Long, event: BankMovement): PayChannel? {
         if (!WeChatCmbMatcher.canMove(db, tx)) return null // 人工选择保留原单，也不能改写已确认、AA 或已退款的账单。
-        val dao = db.transactionDao()
-        val accounts = db.accountDao()
-        val key = accounts.findById(tx.accountId)?.accountKey
+        val key = db.accountDao().findById(tx.accountId)?.accountKey
         val channel = PayChannel.entries.single { it.accountKey == key }
         val name = event.merchantRaw.ifBlank { tx.merchantRaw }
         val target = if (event.channel == PayChannel.WECHAT && WeChatCmbMatcher.isCampusSale(name)) null
             else CmbCaptureCoordinator.campusTarget(db, name)
-        if (tx.paymentChannel != WeChatCmbMatcher.CALIBRATED &&
-            tx.paymentChannel != AlipayCmbCrossMerger.CALIBRATED) {
-            accounts.applyBalanceDelta(tx.accountId, tx.amountCents, event.occurredAt)
+        moveWallet(db, tx, card, channel, event.occurredAt, event.merchantRaw, target?.id, LedgerCaptureBridge.rulesJson)
+        if (channel == PayChannel.ALIPAY) linkPendingAlipayOrder(db, tx.id)
+        return channel
+    }
+
+    /** 招行与其他银行共用迁移逻辑。调用者在同一事务里核实唯一候选及可迁移性。 */
+    suspend fun moveWallet(
+        db: AppDatabase, tx: TransactionEntity, card: Long, channel: PayChannel, at: Long,
+        bankMerchant: String, target: Long?, rules: String,
+    ) {
+        val dao = db.transactionDao()
+        val accounts = db.accountDao()
+        if (tx.paymentChannel != WeChatCmbMatcher.CALIBRATED && tx.paymentChannel != AlipayCmbCrossMerger.CALIBRATED)
+            accounts.applyBalanceDelta(tx.accountId, tx.amountCents, at)
+        accounts.applyBalanceDelta(card, -tx.amountCents, at)
+        if (target != null) accounts.applyBalanceDelta(target, tx.amountCents, at)
+        val alipay = channel == PayChannel.ALIPAY && target == null && AlipayNoticeMatcher.isWalletNotice(tx)
+        val merchant = when {
+            alipay && !AlipayCmbCrossMerger.isPlaceholderMerchant(bankMerchant) &&
+                !AlipayCmbCrossMerger.sameMerchant(tx.merchantRaw, bankMerchant) -> bankMerchant
+            AlipayCmbCrossMerger.isPlaceholderMerchant(tx.merchantRaw) -> bankMerchant.ifBlank { tx.merchantRaw }
+            else -> tx.merchantRaw
         }
-        accounts.applyBalanceDelta(card, -tx.amountCents, event.occurredAt)
-        if (target != null) accounts.applyBalanceDelta(target.id, tx.amountCents, event.occurredAt)
-        val merchant = if (AlipayCmbCrossMerger.isPlaceholderMerchant(tx.merchantRaw))
-            event.merchantRaw.ifBlank { tx.merchantRaw } else tx.merchantRaw
         val normalized = MerchantNormalizer.normalize(merchant)
         val type = if (target == null) TxType.EXPENSE else TxType.TRANSFER
         val title = LedgerCaptureBridge.resolveAliasTitle(db, normalized, merchant.ifBlank { tx.itemTitle }, card, type)
         dao.updateCrossSourceMerge(tx.id, type, if (target == null) tx.effectiveAmountCents else 0L,
-            card, target?.id, merchant, normalized, title, tx.orderId, EnrichmentState.ENRICHED,
+            card, target, merchant, normalized, title, tx.orderId, EnrichmentState.ENRICHED,
             tx.mergedRolesMask or CaptureRole.BANK_NOTIFY.bit)
         if (target != null) {
             dao.updateClassification(tx.id, PaymentIntent.SOCIAL_TRANSFER, tx.classifyTier, tx.reviewStatus, tx.isFirstSeen)
         } else {
-            val verdict = LedgerCaptureBridge.classify(db, LedgerCaptureBridge.rulesJson, merchant, tx.amountCents,
-                tx.occurredAt, accountId = card, txType = type)
+            val verdict = LedgerCaptureBridge.classify(db, rules, merchant, tx.amountCents,
+                if (alipay) at else tx.occurredAt, accountId = card, txType = type)
             dao.updateClassification(tx.id, verdict.categoryId, verdict.tier, verdict.reviewStatus, verdict.isFirstSeen)
         }
         check(dao.linkPayment(tx.id, channel.name) == 1)
-        if (channel == PayChannel.ALIPAY) linkPendingAlipayOrder(db, event.copy(channel = channel), tx.id)
-        return channel
+        if (alipay && at != tx.occurredAt) dao.updateOccurredAt(tx.id, at)
+        if (alipay) settlePurchase(db, tx.id)
     }
 
     /** 确定了一方后，另一钱包的同额消费不能再次领用这张银行回执。 */
@@ -126,7 +163,11 @@ internal object BankWalletMatcher {
         val audit = db.rawCaptureEventDao()
         val receipts = audit.recentNotifications(at - WINDOW, at + WINDOW, tx.amountCents, BankNotificationLedger.DEBIT_EVENT)
             .filter { it.linkedTransactionId == tx.id }
-        if (receipts.isNotEmpty() && tx.paymentChannel in setOf("", Channel.UNKNOWN.name))
+        // 招行通知另走独立入口，没有通用银行回执。配对后也要保留微信渠道，订单号仍等详情确认。
+        val linkedWechat = channel == PayChannel.WECHAT && tx.mergedRolesMask and CaptureRole.BANK_NOTIFY.bit != 0 &&
+            tx.cmbBillKey == null && tx.reviewStatus != ReviewStatus.USER_CONFIRMED && tx.aaReceivableId == null &&
+            tx.type == TxType.EXPENSE && tx.effectiveAmountCents == tx.amountCents
+        if ((receipts.isNotEmpty() || linkedWechat) && tx.paymentChannel in setOf("", Channel.UNKNOWN.name))
             check(db.transactionDao().linkPayment(tx.id, channel.name) == 1)
         receipts.filter { "channel=- " in it.rawTextSanitized &&
                 PayChannel.entries.none { c -> "channel=${c.name} " in it.rawTextSanitized } }
@@ -201,16 +242,21 @@ internal object BankWalletMatcher {
     /** 同一笔只能消耗一次同来源通知。不同的同额通知仍需人工核对，页面重扫则复用原记录。 */
     suspend fun incomingWallet(
         db: AppDatabase, intent: PaymentIntent, wallet: Long, token: String, rulesJson: String,
+        transfersOnly: Boolean = false,
     ): Decision? {
         if (intent.kind != PaymentKind.PAYMENT) return null
         val dao = db.transactionDao()
         val review = WalletNotificationGuard.candidate(wallet, intent, token)
         if (dao.review(review.dedupHash) != null) return Decision(null)
-        val matches = if (intent.captureSource == intent.channel.notifSource || WeChatOutgoing.isPage(token))
+        val candidates = if (intent.captureSource == intent.channel.notifSource || WeChatOutgoing.isPage(token))
             liveCandidates(db, intent.channel, review)
         else bankCandidates(db, intent.channel, intent.amountCents, intent.capturedAt, intent.merchantRaw)
             .filter { intent.channel != PayChannel.WECHAT || it.tx.wechatBillKey == null &&
                 it.tx.occurredAt / 60_000L == intent.capturedAt / 60_000L }
+        // 已由详情核准的订单仍使用原有商户与卡片证据，避免迟到通知再次扣余额。
+        val matches = if (transfersOnly) candidates.filter {
+            it.tx.type == TxType.TRANSFER || AlipayOrderMatcher.verifiedOrder(it.tx)
+        } else candidates
         if (matches.isEmpty()) return null
         val tx = matches.singleOrNull()?.takeIf { it.confident }?.tx
         val bit = intent.captureSource.role().bit
@@ -230,23 +276,41 @@ internal object BankWalletMatcher {
     }
 
     /** 支付宝已先读到带卡号的订单时，只认该行该卡、唯一订单和唯一扣款。 */
-    suspend fun linkPendingAlipayOrder(db: AppDatabase, event: BankMovement, id: Long) {
-        if (event.channel == PayChannel.WECHAT || event.cardLast4 == null) return
-        val wallet = db.accountDao().findByAccountKey(PayChannel.ALIPAY.accountKey)?.takeIf { it.isEnabled } ?: return
+    suspend fun linkPendingAlipayOrder(db: AppDatabase, id: Long) {
         val dao = db.transactionDao()
-        val at = event.occurredAt
-        val review = dao.bankReviewsAt(wallet.id, event.amountCents, false, at - WINDOW, at + WINDOW)
-            .singleOrNull {
-                val method = AlipayFunding.detect(it.fundingHint)
-                !it.resolved && it.dedupHash.startsWith("ali-bill:") && method.kind == AlipayFunding.Kind.BANK &&
-                    BankApp.forName(method.bank) == event.bank && method.last4 == event.cardLast4 &&
-                    (AlipayCmbCrossMerger.sameMerchant(it.merchantRaw, event.merchantRaw) ||
-                        (event.channel == PayChannel.ALIPAY && abs(at - it.occurredAt) <= 2_000L))
-            } ?: return
         val row = dao.findById(id) ?: return
-        val candidates = dao.findByAmountWithin(event.amountCents, review.occurredAt - WINDOW, review.occurredAt + WINDOW)
+        if (!AlipayCmbCrossMerger.acceptsAlipay(row) || row.alipayBillKey != null) return
+        val wallet = db.accountDao().findByAccountKey(PayChannel.ALIPAY.accountKey)?.takeIf { it.isEnabled } ?: return
+        val at = row.occurredAt
+        val cards = db.accountDao().getEnabled()
+        val reviews = dao.bankReviewsAt(wallet.id, row.amountCents, false, at - WINDOW, at + WINDOW)
+        fun waitingNotice(order: SyncReviewEntity) = reviews.singleOrNull {
+            it.resolved && it.originTxId == 0L && it.fundingHint == order.dedupHash &&
+                it.occurredAt / 60_000 == at / 60_000 && WalletNotificationGuard.kind(it) == PaymentKind.PAYMENT
+        }
+        val review = reviews.singleOrNull {
+            if (it.resolved || !it.dedupHash.startsWith("ali-bill:")) return@singleOrNull false
+            val method = AlipayFunding.detect(it.fundingHint)
+            if (method.kind != AlipayFunding.Kind.BANK || method.bank.isBlank() || method.last4.isBlank())
+                return@singleOrNull false
+            val card = cards.singleOrNull { card -> AlipayOrderMatcher.matchesCard(card, method) }
+            card?.id == row.accountId && (AlipayCmbCrossMerger.sameMerchant(it.merchantRaw, row.merchantRaw) ||
+                (row.paymentChannel == PayChannel.ALIPAY.name && abs(at - it.occurredAt) <= 2_000L) ||
+                (it.dedupHash.startsWith("ali-bill:out:order:") && at / 60_000 == it.occurredAt / 60_000 &&
+                    (AlipayNoticeMatcher.isPaired(row) || waitingNotice(it) != null)))
+        } ?: return
+        val candidates = dao.findByAmountWithin(row.amountCents, review.occurredAt - WINDOW, review.occurredAt + WINDOW)
             .filter { it.accountId == row.accountId && it.type != TxType.INCOME && it.reviewStatus != ReviewStatus.IGNORED }
         if (candidates.singleOrNull()?.id == id && dao.findByAlipayBill(review.dedupHash) == null &&
-            dao.linkAlipayBill(id, review.dedupHash) == 1) dao.resolveReview(review.dedupHash, id)
+            dao.linkAlipayBill(id, review.dedupHash) == 1) {
+            dao.resolveReview(review.dedupHash, id)
+            val notice = waitingNotice(review)
+            if (notice != null && !AlipayNoticeMatcher.isPaired(row) && row.type == TxType.EXPENSE &&
+                WeChatCmbMatcher.canMove(db, row)) {
+                AlipayNoticeMatcher.bindNotice(db, row, notice.occurredAt, notice.merchantRaw, LedgerCaptureBridge.rulesJson)
+                dao.resolveReview(notice.dedupHash, id)
+            }
+            AlipayNoticeMatcher.settleVerifiedCard(db, id, review.merchantRaw, LedgerCaptureBridge.rulesJson)
+        }
     }
 }

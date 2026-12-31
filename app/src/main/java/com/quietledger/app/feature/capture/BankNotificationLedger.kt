@@ -24,6 +24,7 @@ internal object BankNotificationLedger {
     enum class Outcome { SKIPPED, REPLAY, HELD, INSERTED, MERGED }
     private const val PREFIX = "bank-notice:"
     private const val CHECK_WECHAT = "|wx-detail"
+    private const val CHECK_ALIPAY = "|ali-detail"
     const val DEBIT_EVENT = "BANK_DEBIT"
 
     fun cards(bank: BankApp, accounts: List<AccountEntity>) = accounts.filter {
@@ -36,6 +37,9 @@ internal object BankNotificationLedger {
     /** 只有多笔可移动的微信消费发生竞争才允许主动同步处理，缺尾号、同卡重报等仍由用户核对。 */
     fun isWechatConflict(review: SyncReviewEntity) = owns(review.dedupHash) && !review.isCredit &&
         review.accountId > 0 && review.fundingHint.endsWith(CHECK_WECHAT)
+
+    fun isAlipayConflict(review: SyncReviewEntity) = owns(review.dedupHash) && !review.isCredit &&
+        review.accountId > 0 && review.fundingHint.endsWith(CHECK_ALIPAY)
 
     fun channel(event: BankMovement) = when (event.channel) {
         PayChannel.ALIPAY -> Channel.ALIPAY
@@ -65,46 +69,58 @@ internal object BankNotificationLedger {
     fun choices(event: BankMovement, accounts: List<AccountEntity>) =
         cards(event.bank, accounts).filter { event.cardLast4 == null || it.cardLast4 == event.cardLast4 }
 
-    suspend fun record(db: AppDatabase, event: BankMovement, token: String): Outcome =
+    suspend fun record(db: AppDatabase, event: BankMovement, token: String, legacy: String? = null): Outcome =
         UnifiedLedgerWriter.withIngestLock(db) {
             val accounts = choices(event, db.accountDao().getEnabled())
             if (accounts.isEmpty()) return@withIngestLock Outcome.SKIPPED
             val dao = db.transactionDao()
             val card = accounts.singleOrNull()?.takeIf { event.cardLast4 != null }
             val review = event.review(card?.id ?: 0L, token)
-            if (dao.findByDedupHash(token) != null || dao.review(review.dedupHash) != null ||
-                AccountRefundLedger.hasReview(db, token)) return@withIngestLock Outcome.REPLAY
+            suspend fun recorded(hash: String) = dao.findByDedupHash(hash) != null ||
+                dao.review(event.review(review.accountId, hash).dedupHash) != null || AccountRefundLedger.hasReview(db, hash)
+            if (recorded(token) || legacy != null && recorded(legacy)) return@withIngestLock Outcome.REPLAY
             if (card == null) {
                 dao.addReview(review)
                 return@withIngestLock Outcome.HELD
             }
             if (event.kind == Kind.REFUND) return@withIngestLock refund(db, card.id, event, token).first
 
+            val decision = event.noticeTime?.let {
+                TimedBankNotice(it, card.id, channel(event)).check(db, "BANK_" + event.kind.name, event.amountCents)
+            }
+            if (decision?.replay != null) return@withIngestLock Outcome.REPLAY
             val orders = if (event.kind == Kind.DEBIT) AlipayOrderMatcher.pendingDebits(db, card.id,
                 event.amountCents, event.occurredAt, event.merchantRaw, event.channel) else emptyList()
             val sameCard = cardMatches(db, review).filterNot {
-                event.kind == Kind.DEBIT && CmbNotificationGuard.otherWallet(it, event.channel)
+                it.id in decision?.independent.orEmpty() ||
+                    event.kind == Kind.DEBIT && CmbNotificationGuard.otherWallet(it, event.channel)
             }
             val wallet = BankWalletMatcher.walletCandidates(db, event, review)
-            if (orders.isNotEmpty()) {
+            if (orders.isNotEmpty() && decision?.ambiguous != true) {
                 val order = orders.singleOrNull()
                 if (order?.confirmed == true && wallet.isEmpty() && sameCard.all { it.id == order.tx.id }) {
                     val id = order.tx.id
                     check(dao.addCaptureRole(id, CaptureRole.BANK_NOTIFY.bit) == 1)
+                    BankWalletMatcher.settlePurchase(db, id)
                     dao.addReview(review.copy(originTxId = id, resolved = true))
-                    audit(db, event.copy(channel = PayChannel.ALIPAY), token, "merge", id)
+                    audit(db, event, token, "merge", id, card.id, PayChannel.ALIPAY)
                     return@withIngestLock Outcome.MERGED
                 }
                 dao.addReview(review.copy(originTxId = order?.tx?.id ?: 0L))
-                audit(db, event, token, "held", null)
+                audit(db, event, token, "held", null, card.id)
                 return@withIngestLock Outcome.HELD
             }
-            if (sameCard.isNotEmpty() || wallet.size > 1 || wallet.singleOrNull()?.confident == false) {
-                val origin = (sameCard + wallet.map { it.tx }).singleOrNull()?.id
-                val detail = sameCard.isEmpty() && wallet.size > 1 && wallet.all { it.wechatNotice && it.confident }
-                dao.addReview(review.copy(originTxId = origin ?: 0L,
-                    fundingHint = if (detail) review.fundingHint + CHECK_WECHAT else review.fundingHint))
-                audit(db, event, token, "held", null)
+            if (decision?.ambiguous == true || sameCard.isNotEmpty() || wallet.size > 1 || wallet.singleOrNull()?.confident == false) {
+                val origin = if (decision?.ambiguous == true) decision.origin else (sameCard + wallet.map { it.tx }).singleOrNull()?.id
+                val detail = when {
+                    decision?.ambiguous == true || sameCard.isNotEmpty() || wallet.size < 2 || wallet.any { !it.confident } -> ""
+                    wallet.all { it.wechatNotice } -> CHECK_WECHAT
+                    wallet.all { !it.wechatNotice && AlipayNoticeMatcher.isWalletNotice(it.tx) } &&
+                        campusTarget(db, event) == null -> CHECK_ALIPAY
+                    else -> ""
+                }
+                dao.addReview(review.copy(originTxId = origin ?: 0L, fundingHint = review.fundingHint + detail))
+                audit(db, event, token, "held", null, card.id)
                 return@withIngestLock Outcome.HELD
             }
             val candidate = wallet.singleOrNull()
@@ -118,7 +134,7 @@ internal object BankNotificationLedger {
                     dao.addReview(review.copy(resolved = true, originTxId = original.id))
                     source
                 }
-                audit(db, event.copy(channel = channel), token, "merge", original.id)
+                audit(db, event, token, "merge", original.id, card.id, channel)
                 Outcome.MERGED
             } else {
                 insert(db, card.id, event, token)
@@ -126,12 +142,15 @@ internal object BankNotificationLedger {
             }
         }
 
-    private suspend fun cardMatches(db: AppDatabase, review: SyncReviewEntity): List<TransactionEntity> {
+    private suspend fun cardMatches(
+        db: AppDatabase, review: SyncReviewEntity, includeHeld: Boolean = false,
+    ): List<TransactionEntity> {
         val from = review.occurredAt - CmbNotificationGuard.WINDOW_MS
         val to = review.occurredAt + CmbNotificationGuard.WINDOW_MS
         val kind = if (review.isCredit) "BANK_CREDIT" else DEBIT_EVENT
-        val ids = db.rawCaptureEventDao().recentNotifications(from, to, review.amountCents, kind)
-            .mapNotNull { it.linkedTransactionId }.distinct()
+        val nearby = db.rawCaptureEventDao().recentNotifications(from, to, review.amountCents, kind)
+        val related = if (includeHeld) TimedBankNotice.reviewEvents(db, kind, review) else emptyList()
+        val ids = (nearby + related).mapNotNull { it.linkedTransactionId }.distinct()
         val dao = db.transactionDao()
         val rows = dao.findByAmountWithin(review.amountCents, from, to)
         return (rows + if (ids.isEmpty()) emptyList() else dao.findByIds(ids)).distinctBy { it.id }.filter {
@@ -145,7 +164,7 @@ internal object BankNotificationLedger {
         if (event.kind == Kind.REFUND) return emptyList()
         val ids = choices(event, db.accountDao().getEnabled()).map { it.id }
             .filter { review.accountId == 0L || review.accountId == it }
-        val same = ids.flatMap { cardMatches(db, review.copy(accountId = it)) }
+        val same = ids.flatMap { cardMatches(db, review.copy(accountId = it), includeHeld = true) }
             .filterNot { event.kind == Kind.DEBIT && CmbNotificationGuard.otherWallet(it, event.channel) }
         if (review.accountId == 0L || ids.isEmpty()) return same
         val orders = if (event.kind == Kind.DEBIT) AlipayOrderMatcher.pendingDebits(db, review.accountId,
@@ -199,8 +218,8 @@ internal object BankNotificationLedger {
         val result = UnifiedLedgerWriter.ingestInTx(db, signal)
         check(result is UnifiedLedgerWriter.ItemOutcome.Inserted)
         if (!credit) check(db.transactionDao().linkPayment(result.entity.id, channel(event).name) == 1)
-        audit(db, event, token, "insert", result.entity.id)
-        if (!credit) BankWalletMatcher.linkPendingAlipayOrder(db, event, result.entity.id)
+        audit(db, event, token, "insert", result.entity.id, card)
+        if (!credit) BankWalletMatcher.linkPendingAlipayOrder(db, result.entity.id)
         return result.entity.id
     }
 
@@ -211,12 +230,15 @@ internal object BankNotificationLedger {
                 event.occurredAt - TimeWindows.refundWindowMs(), event.occurredAt).filter { it.accountId == card }
             BankWalletMatcher.refundOrigin(db, paid, event.amountCents, event.merchantRaw, channel)
         }
-        val result = AccountRefundLedger.recordInTx(db, AccountRefundLedger.Request(
+        val request = AccountRefundLedger.Request(
             accountId = card, amountCents = event.amountCents, occurredAt = event.occurredAt,
             title = event.merchantRaw.ifBlank { event.bank.label } + "退款", merchantHint = event.merchantRaw,
             dedupHash = token, captureSource = CaptureSource.BANK_APP_NOTIF, packageName = event.bank.packageName,
             requireBillEvidence = true, anchorOriginId = origin?.id?.takeIf { dao.findRefundsOf(it).isEmpty() },
-        ))
+        )
+        val result = event.noticeTime?.let {
+            TimedBankNotice(it, card, channel(event)).refundInTx(db, "BANK_REFUND", request)
+        } ?: AccountRefundLedger.recordInTx(db, request)
         return when (result) {
             is AccountRefundLedger.Result.Linked -> Outcome.INSERTED to result.refundTxId
             is AccountRefundLedger.Result.NeedsReview -> Outcome.HELD to result.refundTxId
@@ -260,11 +282,16 @@ internal object BankNotificationLedger {
             true
         }
 
-    private suspend fun audit(db: AppDatabase, event: BankMovement, token: String, action: String, id: Long?) {
+    private suspend fun audit(
+        db: AppDatabase, event: BankMovement, token: String, action: String, id: Long?,
+        card: Long? = null, pairedChannel: PayChannel? = event.channel,
+    ) {
+        val proof = if (card != null && event.noticeTime != null)
+            TimedBankNotice(event.noticeTime, card, channel(event)).evidence else ""
         db.rawCaptureEventDao().insert(RawCaptureEventEntity(
             eventKind = "BANK_" + event.kind.name, source = CaptureSource.BANK_APP_NOTIF,
             packageName = event.bank.packageName, parsedAmountCents = event.amountCents,
-            rawTextSanitized = "notice=$token channel=${event.channel?.name ?: "-"} decision=$action",
+            rawTextSanitized = "notice=$token channel=${pairedChannel?.name ?: "-"} decision=$action$proof",
             linkedTransactionId = id, capturedAt = event.occurredAt,
         ))
     }

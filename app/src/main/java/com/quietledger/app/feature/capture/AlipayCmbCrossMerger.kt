@@ -27,9 +27,9 @@ object AlipayCmbCrossMerger {
     internal fun cardMatches(card: AccountEntity, funding: AlipayFunding): Boolean {
         if (!BankCardLookup.isEnabledBankCard(card)) return false
         if (funding.last4.isNotEmpty() && card.cardLast4 != funding.last4) return false
+        if (funding.bank == "招商银行") return BankCardLookup.isCmbBankCard(card)
         BankApp.forName(funding.bank)?.let { return BankApp.forName(card.bankName) == it && !BankCardLookup.isCmbBankCard(card) }
-        return funding.bank.isEmpty() || card.bankName.orEmpty().contains(funding.bank) ||
-            card.name.contains(funding.bank) || (funding.bank == "招商银行" && BankCardLookup.isCmbBankCard(card))
+        return funding.bank.isEmpty() || card.bankName.orEmpty().contains(funding.bank) || card.name.contains(funding.bank)
     }
 
     fun acceptsAlipay(tx: TransactionEntity) = tx.wechatBillKey == null &&
@@ -165,6 +165,13 @@ object AlipayCmbCrossMerger {
         incomingRoleBit: Int,
         rulesJson: String,
         funding: AlipayFunding = AlipayFunding(AlipayFunding.Kind.UNKNOWN),
+    ): TransactionEntity? = mergeAlipayInTx(db, amountCents, occurredAt, incomingMerchant, incomingRoleBit,
+        rulesJson, funding, transfersOnly = false)
+
+    /** 普通付款只在同一分钟配对，已记账的内部转账仍按原规则补充支付宝来源。 */
+    internal suspend fun mergeAlipayInTx(
+        db: AppDatabase, amountCents: Long, occurredAt: Long, incomingMerchant: String, incomingRoleBit: Int,
+        rulesJson: String, funding: AlipayFunding, transfersOnly: Boolean,
     ): TransactionEntity? {
         if (amountCents <= 0L || (funding.kind != AlipayFunding.Kind.BANK &&
                 funding.kind != AlipayFunding.Kind.UNKNOWN)) return null
@@ -177,7 +184,8 @@ object AlipayCmbCrossMerger {
             .filter { tx ->
                 cards.any { it.id == tx.accountId } && acceptsAlipay(tx) && tx.alipayBillKey == null &&
                     tx.refundOfTxId == null && tx.reviewStatus != ReviewStatus.IGNORED &&
-                    (tx.type == TxType.EXPENSE || (tx.type == TxType.TRANSFER && tx.targetAccountId != alipayId)) &&
+                    ((!transfersOnly && tx.type == TxType.EXPENSE) ||
+                        (tx.type == TxType.TRANSFER && tx.targetAccountId != alipayId)) &&
                     compatible(tx.merchantRaw, incomingMerchant, targetedCard)
             }
         val target = candidates.singleOrNull() ?: return null

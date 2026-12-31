@@ -9,6 +9,7 @@ import com.quietledger.app.core.engine.ledger.TransferRules
 import com.quietledger.app.core.engine.notify.PackageWhitelist
 import com.quietledger.app.core.engine.payment.AlipayFunding
 import com.quietledger.app.core.engine.payment.PayChannel
+import com.quietledger.app.core.engine.payment.PaymentKind
 import com.quietledger.app.core.model.AccountType
 import com.quietledger.app.core.model.AccountKeys
 import com.quietledger.app.core.model.CaptureSource
@@ -20,37 +21,54 @@ import com.quietledger.app.feature.capture.AlipayCmbCrossMerger
 import com.quietledger.app.feature.capture.BankWalletMatcher
 import com.quietledger.app.feature.capture.CaptureSignal
 import com.quietledger.app.feature.capture.UnifiedLedgerWriter
+import com.quietledger.app.feature.capture.WalletNotificationGuard
 
 /** 未知付款方式只提供候选。点击时再次在入账事务内校验，避免旧界面覆盖新流水。 */
 internal object AlipayBillReview {
     private const val NOTICE = "ali-notice:"
     fun owns(key: String) = key.startsWith("ali-bill:") || key.startsWith(NOTICE)
 
+    suspend fun deferNotice(db: AppDatabase, notice: SyncReviewEntity, origin: Long = 0L) {
+        val dao = db.transactionDao()
+        dao.addReview(notice.copy(dedupHash = NOTICE + notice.dedupHash.substringAfterLast(':'),
+            originTxId = origin, fundingHint = "未显示付款方式"))
+        dao.addReview(notice.copy(originTxId = origin, resolved = true))
+    }
+
     /** 缺少付款方式且有可能对应的银行卡原单时，保留通知令牌，单独挂一条可核对的候选。 */
     suspend fun holdBankConflict(db: AppDatabase, notice: SyncReviewEntity): Boolean {
         val dao = db.transactionDao()
         val minute = notice.occurredAt / 60_000 * 60_000
         val pending = dao.bankReviewsAt(notice.accountId, notice.amountCents, false, minute, minute + 59_999)
-        if (pending.any { it.dedupHash.startsWith("ali-bill:") && !it.resolved &&
-                AlipayCmbCrossMerger.sameMerchant(it.merchantRaw, notice.merchantRaw) }) return true
-        val candidate = notice.copy(dedupHash = NOTICE + notice.dedupHash.substringAfterLast(':'),
-            fundingHint = "未显示付款方式")
+        val orders = pending.filter { it.dedupHash.startsWith("ali-bill:") && !it.resolved &&
+            AlipayCmbCrossMerger.sameMerchant(it.merchantRaw, notice.merchantRaw) }
+        if (orders.isNotEmpty()) {
+            // 详情先到、银行卡还没来。复用已处理的通知令牌记录唯一的订单摘要，不再扣余额或新增待办。
+            val order = orders.singleOrNull()?.takeIf {
+                WalletNotificationGuard.kind(notice) == PaymentKind.PAYMENT &&
+                    it.dedupHash.startsWith("ali-bill:out:order:") &&
+                    AlipayFunding.detect(it.fundingHint).kind == AlipayFunding.Kind.BANK
+            }
+            dao.addReview(notice.copy(resolved = true, fundingHint = order?.dedupHash ?: notice.fundingHint))
+            return true
+        }
         val cards = db.accountDao().getEnabled().filter { it.type == AccountType.BANK_CARD }
-        val possible = matches(db, candidate, cards).any { tx ->
+        val possible = matches(db, notice, cards).any { tx ->
             tx.occurredAt / 60_000 == notice.occurredAt / 60_000 &&
                 (AlipayCmbCrossMerger.isPlaceholderMerchant(tx.merchantRaw) ||
                     AlipayCmbCrossMerger.sameMerchant(tx.merchantRaw, notice.merchantRaw) ||
                     AlipayCmbCrossMerger.isPlaceholderMerchant(notice.merchantRaw))
         }
-        if (possible) dao.addReview(candidate)
+        if (possible) deferNotice(db, notice)
         return possible
     }
 
     suspend fun noticeFor(db: AppDatabase, wallet: Long, amount: Long, time: Long, merchant: String): SyncReviewEntity? {
         val minute = time / 60_000 * 60_000
-        return db.transactionDao().bankReviewsAt(wallet, amount, false, minute, minute + 59_999).singleOrNull {
-            it.dedupHash.startsWith(NOTICE) && AlipayCmbCrossMerger.sameMerchant(it.merchantRaw, merchant)
-        }
+        val notices = db.transactionDao().bankReviewsAt(wallet, amount, false, minute, minute + 59_999)
+            .filter { it.dedupHash.startsWith(NOTICE) }
+        return notices.singleOrNull { AlipayCmbCrossMerger.sameMerchant(it.merchantRaw, merchant) }
+            ?: notices.singleOrNull()?.takeIf { !it.resolved && it.originTxId > 0 }
     }
 
     fun choices(review: SyncReviewEntity, accounts: List<AccountEntity>): List<AccountEntity> {

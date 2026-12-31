@@ -98,7 +98,9 @@ class LedgerNotificationListener : NotificationListenerService() {
         val sbnWhen = sbn.notification?.`when` ?: 0L
         val activeAll = runCatching { activeNotifications?.toList().orEmpty() }.getOrDefault(emptyList())
         // 过滤掉此前已被本服务消费过的同组兄弟通知，防止新通知到达时因旧通知仍在通知栏而被拿新 postTime 重读一遍
-        val unseenSiblings = activeAll.filter { other ->
+        // 招行与其他手机银行一样逐条用自己的系统身份和投递时间，摘要有子通知时不再入账。
+        val cmb = PackageWhitelist.isCmb(packageName)
+        val unseenSiblings = if (cmb) emptyList() else activeAll.filter { other ->
             if (other.packageName != packageName ||
                 !GroupMergeRules.shouldMerge(sbn.groupKey, sbnKey, other.groupKey, other.key.orEmpty())
             ) {
@@ -114,8 +116,14 @@ class LedgerNotificationListener : NotificationListenerService() {
             )
         }
         // 同组合并由 GroupMergeRules 兜底：groupKey 为 null 时不会读入任何外部通知文本。
-        val payload = runCatching { NotificationPayloadReader.read(sbn, unseenSiblings) }.getOrNull() ?: return
-        if (!recentCache.markIfNew(packageName, sbnKey, sbnWhen, payload.combinedText, nowElapsed)) {
+        val payload = runCatching {
+            if (cmb) NotificationPayloadReader.readBank(sbn) { activeAll }
+            else NotificationPayloadReader.read(sbn, unseenSiblings)
+        }.getOrNull() ?: return
+        // combinedText 会把两条相同明细压成一条。缓存和系统身份都必须保留折叠行次数。
+        val identityText = if (cmb && payload.textLines.size > 1)
+            payload.textLines.joinToString("\u001f", prefix = payload.title + "\u001f") else payload.combinedText
+        if (!recentCache.markIfNew(packageName, sbnKey, sbnWhen, identityText, nowElapsed)) {
             return
         }
         unseenSiblings.forEach { other ->
@@ -129,7 +137,7 @@ class LedgerNotificationListener : NotificationListenerService() {
             )
         }
         // 折叠通知的每一行是一笔独立扣款，必须逐条落库，不能只取第一条。
-        val events = if (PackageWhitelist.isCmb(packageName)) {
+        val events = if (cmb) {
             freshCmbEvents(payload, sbnKey, nowElapsed)
         } else NotificationRouter.routeAll(payload)
         // 支付裁决只在主线程算这一次，落库分支直接消费结果（不重复跑正则/关键词闸门）。
@@ -138,9 +146,9 @@ class LedgerNotificationListener : NotificationListenerService() {
         // 优先使用已缓存在桥接里的规则 JSON，避免高频回调每次重复读 assets。
         val rulesJson = LedgerCaptureBridge.rulesJson.ifBlank { runCatching { rulesJson() }.getOrDefault("") }
         scope.launch {
-            val digest = if (sbnKey.isNotBlank() && (PackageWhitelist.isCmb(packageName) || payments.isNotEmpty())) {
+            val digest = if (sbnKey.isNotBlank() && (cmb || payments.isNotEmpty())) {
                 val identityTime = sbnWhen.takeIf { it > 0 } ?: payload.postTime
-                NotificationIdentityCache.digestOf(packageName, sbnKey, identityTime, payload.combinedText)
+                NotificationIdentityCache.digestOf(packageName, sbnKey, identityTime, identityText)
             } else null
             for ((index, event) in events.withIndex()) {
                 // 先留脱敏审计（SPEC §2 只记尾号与金额），再转成账单行。
@@ -167,7 +175,7 @@ class LedgerNotificationListener : NotificationListenerService() {
                                 IngestFailures.record(IngestFailures.Item("招行通知", event.occurredAt, event.amountCents), it)
                             } else Log.w(TAG, "cmb credit failed: ${it.javaClass.simpleName}")
                         }
-                    is NotifyEvent.CmbRefund -> runCatching { bridgeRefund { db -> CmbCaptureCoordinator.recordRefund(db, event) } }
+                    is NotifyEvent.CmbRefund -> runCatching { bridgeRefund { db -> CmbCaptureCoordinator.recordRefund(db, event, notice) } }
                         .onFailure {
                             if (it is kotlinx.coroutines.CancellationException) throw it
                             if (it is android.database.SQLException) {
@@ -230,11 +238,20 @@ class LedgerNotificationListener : NotificationListenerService() {
 
     // 同一条通知从单行扩展成多行时，只处理新增明细。单行的新推送仍交给身份令牌和 5 秒核对。
     private fun freshCmbEvents(payload: NotificationPayload, key: String, now: Long): List<NotifyEvent> {
-        if (key.isBlank()) return NotificationRouter.routeAll(payload)
-        val rows = payload.textLines.ifEmpty { listOf(payload.text) }.mapNotNull { line ->
-            val events = NotificationRouter.routeAll(payload.copy(text = line, textLines = listOf(line)))
-            if (events.isEmpty()) null
-            else NotificationIdentityCache.digestOf(payload.packageName, key, 0, line) to events
+        val events = NotificationRouter.routeAll(payload)
+        if (key.isBlank()) return events
+        val counts = mutableMapOf<String, Int>()
+        val rows = events.map { event ->
+            val row = when (event) {
+                is NotifyEvent.CmbDebit -> event.noticeTime?.bodyHash ?: event.copy(occurredAt = 0L).toString()
+                is NotifyEvent.CmbCredit -> event.noticeTime?.bodyHash ?: event.copy(occurredAt = 0L).toString()
+                is NotifyEvent.CmbRefund -> event.noticeTime?.bodyHash ?: event.copy(occurredAt = 0L).toString()
+                else -> error("非招行事件")
+            }
+            val digest = NotificationIdentityCache.digestOf(payload.packageName, key, 0, row)
+            val occurrence = counts.getOrDefault(digest, 0)
+            counts[digest] = occurrence + 1
+            "$digest/$occurrence" to event
         }
         if (rows.isEmpty()) return emptyList()
         val previous = synchronized(cmbSnapshots) {
@@ -246,7 +263,7 @@ class LedgerNotificationListener : NotificationListenerService() {
             cmbSnapshots[key] = now to rows.map { it.first }.toSet()
             old
         }
-        return rows.filterNot { rows.size > 1 && it.first in previous }.flatMap { it.second }
+        return rows.filterNot { rows.size > 1 && it.first in previous }.map { it.second }
     }
 
     override fun onNotificationRemoved(sbn: StatusBarNotification?) {

@@ -551,11 +551,12 @@ object WeChatAccessibilityCoordinator {
         }
 
         if (row.kind == PaymentKind.PAYMENT) {
-            val unique = page.none { other ->
+            val competing = page.filter { other ->
                 other !== row && other.kind == row.kind && other.amountCents == row.amountCents &&
-                    other.occurredAt / 60_000L == minute && WeChatCmbMatcher.sameShop(row.title, other.title)
+                    other.occurredAt / 60_000L == minute
             }
-            WeChatCmbMatcher.incomingBill(db, account.id, row, unique)?.let { id ->
+            val uniqueShop = competing.none { WeChatCmbMatcher.sameShop(row.title, it.title) }
+            WeChatCmbMatcher.incomingBill(db, account.id, row, uniqueShop, competing.isEmpty())?.let { id ->
                 if (id > 0) matchedOrInsertedIds += id
                 val reason = when {
                     id > 0 -> "银行卡微信支付已关联"

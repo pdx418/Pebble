@@ -1,5 +1,6 @@
 package com.quietledger.app.core.engine.notify
 
+import com.quietledger.app.core.engine.cmb.CmbQueryParser
 import com.quietledger.app.core.engine.payment.PayChannel
 import com.quietledger.app.core.model.PendingSignal
 
@@ -14,6 +15,7 @@ sealed interface NotifyEvent {
         val merchantRaw: String,
         val channel: PayChannel?,
         val occurredAt: Long,
+        val noticeTime: BankNoticeTime? = null,
     ) : NotifyEvent {
         enum class Kind { DEBIT, CREDIT, REFUND }
     }
@@ -25,7 +27,9 @@ sealed interface NotifyEvent {
         val merchantRaw: String,
         val occurredAt: Long,
         val packageName: String,
-        val isRepayment: Boolean = false
+        val isRepayment: Boolean = false,
+        val channel: CmbQueryParser.Channel = CmbQueryParser.paymentChannel(merchantRaw),
+        val noticeTime: BankNoticeTime? = null,
     ) : NotifyEvent
 
     /** 招行入账（工资、报销、转账入账等，排除退款/冲正以免虚增净收入）：正整数分。 */
@@ -34,7 +38,8 @@ sealed interface NotifyEvent {
         val amountCents: Long,
         val merchantRaw: String,
         val occurredAt: Long,
-        val packageName: String
+        val packageName: String,
+        val noticeTime: BankNoticeTime? = null,
     ) : NotifyEvent
 
     /** 招行退款 / 退货 / 冲正：正整数分，落库时按同卡原支出冲销，不计收入。 */
@@ -43,7 +48,8 @@ sealed interface NotifyEvent {
         val amountCents: Long,
         val merchantRaw: String,
         val occurredAt: Long,
-        val packageName: String
+        val packageName: String,
+        val noticeTime: BankNoticeTime? = null,
     ) : NotifyEvent
 
     /**

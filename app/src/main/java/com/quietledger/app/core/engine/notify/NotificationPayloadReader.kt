@@ -24,16 +24,13 @@ object NotificationPayloadReader {
 
     fun read(sbn: StatusBarNotification, active: List<StatusBarNotification> = emptyList()): NotificationPayload {
         val own = extract(sbn)
-        // 折叠行可能是同额的两笔交易，保留次数。展开文本和正文只取一份。
-        if (BankApp.forPackage(sbn.packageName) != null) {
-            return NotificationPayload(sbn.packageName, own.title, own.text, own.lines, sbn.postTime, sbn.groupKey)
-        }
+        val self = NotificationNotice(sbn.packageName, sbn.key, sbn.groupKey, own.title, own.text, own.lines)
+        if (BankApp.forPackage(sbn.packageName) != null) return assemblePayload(self, emptyList(), sbn.postTime)
         // 先筛后读：白名单外包名与不同组通知不进候选集，extract 绝不触碰它们的 extras。
         val siblings = active.filter {
             it.packageName == sbn.packageName && PackageWhitelist.isAllowed(it.packageName) && sbn.groupKey != null &&
                 GroupMergeRules.shouldMerge(sbn.groupKey, sbn.key, it.groupKey, it.key)
         }
-        val self = NotificationNotice(sbn.packageName, sbn.key, sbn.groupKey, own.title, own.text, own.lines)
         return assemblePayload(self, listOf(self) + siblings.map { it.asNotice(extract(it)) }, sbn.postTime)
     }
 

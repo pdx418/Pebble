@@ -119,7 +119,7 @@ class Batch3CaptureAndDedupTest {
         setBalance("CMB_4601", 100_000L)
         setBalance("NEU_CAMPUS", 20_000L)
 
-        val t0 = 1_764_304_440_000L
+        val t0 = 1_764_300_120_000L // 与通知正文的北京时间 11:22 对齐。
         val alipayDecision = AlipayParser.parse(
             NotificationPayload(
                 packageName = PackageWhitelist.ALIPAY,
@@ -168,7 +168,7 @@ class Batch3CaptureAndDedupTest {
         setBalance("CMB_4601", 100_000L)
         setBalance("NEU_CAMPUS", 20_000L)
 
-        val t0 = 1_764_304_440_000L
+        val t0 = 1_764_300_120_000L // 与通知正文的北京时间 11:22 对齐。
         val cmbEvent = CmbParser.parse(
             NotificationPayload(
                 packageName = PackageWhitelist.CMB,
@@ -196,6 +196,27 @@ class Batch3CaptureAndDedupTest {
         assertEquals(cmbTxId, rows.single().id)
         assertEquals(CaptureRole.BANK_NOTIFY.bit or CaptureRole.PAYMENT_NOTIFY.bit, rows.single().mergedRolesMask)
         assertEquals(50_000L, db.accountDao().findByAccountKey("ALIPAY_BALANCE")!!.balanceCents)
+        assertEquals(90_000L, db.accountDao().findByAccountKey("CMB_4601")!!.balanceCents)
+        assertEquals(30_000L, db.accountDao().findByAccountKey("NEU_CAMPUS")!!.balanceCents)
+    }
+
+    @Test
+    fun campusDebitDoesNotAbsorbAnUnrelatedAlipayPaymentAtDeliveryTime() = runBlocking {
+        setBalance("ALIPAY_BALANCE", 50_000L)
+        setBalance("CMB_4601", 100_000L)
+        setBalance("NEU_CAMPUS", 20_000L)
+        val delivered = 1_764_304_440_000L // 北京时间 12:34，晚于充值 72 分钟。
+        val payment = AlipayParser.parse(NotificationPayload(PackageWhitelist.ALIPAY,
+            "交易提醒", "你有一笔100.00元的支出，点击领取35个支付宝积分。", postTime = delivered))
+            .single() as CaptureDecision.DirectRecord
+        LedgerCaptureBridge.persistPaymentInto(db, payment.intent)
+        val event = CmbParser.parse(NotificationPayload(PackageWhitelist.CMB, "交易提醒",
+            "您账户4601于11月28日11:22在【支付宝-东北大学】发生快捷支付扣款，人民币100.00",
+            postTime = delivered + 1_000)).single()
+        assertEquals(1_764_300_120_000L, event.occurredAt)
+        assertTrue(CmbCaptureCoordinator.record(db, event, rulesJson).inserted)
+        assertEquals(2, db.transactionDao().count())
+        assertEquals(40_000L, db.accountDao().findByAccountKey("ALIPAY_BALANCE")!!.balanceCents)
         assertEquals(90_000L, db.accountDao().findByAccountKey("CMB_4601")!!.balanceCents)
         assertEquals(30_000L, db.accountDao().findByAccountKey("NEU_CAMPUS")!!.balanceCents)
     }

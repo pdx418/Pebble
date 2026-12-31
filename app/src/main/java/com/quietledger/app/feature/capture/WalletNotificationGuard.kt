@@ -52,7 +52,7 @@ internal object WalletNotificationGuard {
         val at = review.occurredAt
         val page = isPage(review.dedupHash)
         val account = db.accountDao().findById(review.accountId)
-        if (review.fundingHint == WeChatCmbMatcher.BILL_REVIEW) return WeChatCmbMatcher.bankMatches(db, review)
+        if (WeChatCmbMatcher.isBillCheck(review)) return WeChatCmbMatcher.bankMatches(db, review)
         if (review.fundingHint == BankWalletMatcher.REVIEW_HINT) {
             val channel = PayChannel.entries.find { it.accountKey == account?.accountKey } ?: return emptyList()
             return BankWalletMatcher.liveCandidates(db, channel, review).map { it.tx }
@@ -117,7 +117,7 @@ internal object WalletNotificationGuard {
             val token = hash.substringAfterLast(':')
             val id = if (mergeId != null) {
                 val original = matches(db, review).singleOrNull { it.id == mergeId } ?: return@withIngestLock false
-                if (review.fundingHint == WeChatCmbMatcher.BILL_REVIEW) {
+                if (WeChatCmbMatcher.isBillCheck(review)) {
                     WeChatCmbMatcher.bindBill(db, original, token)
                 }
                 if (review.fundingHint == BankWalletMatcher.REVIEW_HINT) {
@@ -132,12 +132,13 @@ internal object WalletNotificationGuard {
                 val pkg = if (channel == PayChannel.WECHAT) PackageWhitelist.WECHAT else PackageWhitelist.ALIPAY
                 val intent = PaymentIntent(channel, kind, review.amountCents, review.merchantRaw,
                     capturedAt = review.occurredAt, packageName = pkg,
-                    captureSource = if (isPage(hash) || review.fundingHint == WeChatCmbMatcher.BILL_REVIEW)
+                    captureSource = if (isPage(hash) || WeChatCmbMatcher.isBillCheck(review))
                         channel.a11ySource else channel.notifSource)
                 val inserted = SingleSourceLedger.recordInTx(db, intent, rules, dedupHashOverride = token,
                     confirmedIndependent = true) ?: return@withIngestLock false
-                if (review.fundingHint == WeChatCmbMatcher.BILL_REVIEW) {
+                if (WeChatCmbMatcher.isBillCheck(review)) {
                     check(dao.linkPayment(inserted.id, WeChatCmbMatcher.BALANCE, wechatKey = token) == 1)
+                    BankWalletMatcher.settlePurchase(db, inserted.id)
                 }
                 dao.removeReview(hash)
                 inserted.id
