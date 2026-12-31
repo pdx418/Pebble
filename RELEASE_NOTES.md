@@ -1,3 +1,19 @@
+# Pebble 1.3.3 · 商家归并更方便
+
+2026 年 12 月 31 日 · Android 8.0 及以上 · 版本代码 24
+
+**[下载 Pebble 1.3.3 APK（8.51 MiB）](https://github.com/pdx418/Pebble/releases/download/v1.3.3/Pebble-1.3.3.apk)** · [SHA-256 校验文件](https://github.com/pdx418/Pebble/releases/download/v1.3.3/SHA256SUMS.txt)
+
+- 在「账单 → 商家 → 归并商家」里，换关键词搜索也会保留勾选。归并名称自动填入，可修改，确认前能预览消费次数和净支出。
+- 点「已归并」可查看分组，确认后可解除。归并只影响商家统计和退款推荐，原账单的名称和分类保持不变。
+- 减少列表底部留白，键盘弹出和收起时，输入框和列表一起平滑移动。
+
+沿用原正式签名，可覆盖安装。升级前建议先备份账本。[使用教程](使用教程.md#归并商家) · [1.3.2 历史发布页](https://github.com/pdx418/Pebble/releases/tag/v1.3.2)
+
+APK SHA-256 `8de507e52cd1a4ee1a31fbedab673472ec5ab670c431b0bceef7446163920c32`
+
+---
+
 # Pebble 1.3.2 · 银行提醒晚到、重发和同额付款怎么记
 
 2026 年 12 月 31 日 · Android 8.0 及以上 · 版本代码 23 · 8.48 MiB

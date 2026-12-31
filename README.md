@@ -30,9 +30,9 @@ Pebble 是一款基于 Android 开发的本地自动记账应用，最初是我�
 
 ## 最新版本及 APK 下载
 
-**1.3.2 轻量版** · 无联网权限 · Android 8.0 起 · 简体中文 · 无需 Root · 无需注册 Pebble 账户 · [非商用许可](LICENSE)
+**1.3.3 轻量版** · 无联网权限 · Android 8.0 起 · 简体中文 · 无需 Root · 无需注册 Pebble 账户 · [非商用许可](LICENSE)
 
-**[下载 Pebble 1.3.2 APK（8.48 MiB）](https://github.com/pdx418/Pebble/releases/download/v1.3.2/Pebble-1.3.2.apk)** · [发布页](https://github.com/pdx418/Pebble/releases/tag/v1.3.2) · [校验文件](https://github.com/pdx418/Pebble/releases/download/v1.3.2/SHA256SUMS.txt)
+**[下载 Pebble 1.3.3 APK（8.51 MiB）](https://github.com/pdx418/Pebble/releases/download/v1.3.3/Pebble-1.3.3.apk)** · [发布页](https://github.com/pdx418/Pebble/releases/tag/v1.3.3) · [校验文件](https://github.com/pdx418/Pebble/releases/download/v1.3.3/SHA256SUMS.txt)
 
 > [!WARNING]
 > **微信自动记账与账单同步使用提醒**
@@ -51,7 +51,7 @@ Pebble 是一款基于 Android 开发的本地自动记账应用，最初是我�
 
 [使用教程](使用教程.md) · [权限对照表](#关于权限与隐私) · [隐私与权限](隐私与权限.md) · [更新说明](RELEASE_NOTES.md) · [从源码构建](docs/构建与测试.md) · [开发实践](docs/Pebble-自动记账开发实践与技术难点.md)
 
-**1.3.2 改进了银行提醒晚到、重复推送和同额连付时的记账。** 例如 19:04 微信刷卡，银行通知到 19:11 才送达。正文写明交易时间、能唯一核对到这笔付款时，账本只扣银行卡。升级不会批量改写旧账。[查看判断逻辑和例子](RELEASE_NOTES.md) · [如何核对扣款账户](使用教程.md#微信转账和银行卡付款) · [银行卡同步为何调整](#关于-130-版本的一些调整)
+**1.3.3 优化了商家归并。** 换关键词搜索也能保留勾选，确认前可查看消费次数和净支出。键盘开合更平滑，列表底部留白更少。[查看归并步骤](使用教程.md#归并商家)
 
 > **第一次使用**　新账本只启用微信零钱。可先手动记一笔，再按需配置其他钱包和权限。
 >
@@ -262,7 +262,7 @@ Android 的无障碍服务可以通过应用提供的页面节点树，获取当
 
 ## 关于权限与隐私
 
-从 1.2.0 开始，Pebble 公开版已移除联网权限和读取网络状态的权限，1.3.2 也依然如此。
+从 1.2.0 开始，Pebble 公开版已移除联网权限和读取网络状态的权限，1.3.3 也依然如此。
 
 下面列出每项功能单独使用时需要的授权。需要同时核对通知和钱包账单时，请分别开启对应的权限。
 
@@ -294,22 +294,28 @@ Android 会把通知事件交给经授权的服务。Pebble 按来源过滤，�
 
 ## 安装与升级
 
-[下载 1.3.2 正式安装包](https://github.com/pdx418/Pebble/releases/download/v1.3.2/Pebble-1.3.2.apk)，或到[发布页](https://github.com/pdx418/Pebble/releases/tag/v1.3.2)的 Assets 里选择 `Pebble-1.3.2.apk`。标为 Source code 的压缩包供开发者使用。
+[下载 1.3.3 正式安装包](https://github.com/pdx418/Pebble/releases/download/v1.3.3/Pebble-1.3.3.apk)，或到[发布页](https://github.com/pdx418/Pebble/releases/tag/v1.3.3)的 Assets 里选择 `Pebble-1.3.3.apk`。标为 Source code 的压缩包供开发者使用。
 
-- **覆盖安装**　1.3.2、1.3.1、1.3.0、1.2.1、1.2.0 与 1.1.15 正式版使用相同包名和签名。遇到签名冲突请停止安装，保留原应用和数据。请勿通过卸载来解决冲突。
+- **覆盖安装**　1.3.3、1.3.2、1.3.1、1.3.0、1.2.1、1.2.0 与 1.1.15 正式版使用相同包名和签名。遇到签名冲突请停止安装，保留原应用和数据。请勿通过卸载来解决冲突。
 - **旧校园卡**　保留历史账户、交易和备份兼容性，可手动校准余额。升级后会清理旧登录资料、定时同步和专用提醒。新账本不再提供校园卡。
 - **余额核对**　升级后检查各钱包余额、近期流水和收件箱。原有的疑似重复记录会保留，请对照原单核实。
 
-### 核对 1.3.2 安装包
+### 核对 1.3.3 安装包
 
-| 校验项目 | 1.3.2 正式版 |
+| 校验项目 | 1.3.3 正式版 |
 | --- | --- |
-| 应用标识和版本代码 | `com.quietledger.app` · `23` |
-| 文件大小 | 8,887,558 字节（8.48 MiB） |
-| APK SHA-256 | `377b7f9893d87008c053c87b542693a002726eb6b7a1eaa0f719cecb7f3bd7b1` |
+| 应用标识和版本代码 | `com.quietledger.app` · `24` |
+| 文件大小 | 8,920,326 字节（8.51 MiB） |
+| APK SHA-256 | `8de507e52cd1a4ee1a31fbedab673472ec5ab670c431b0bceef7446163920c32` |
 | 签名证书 SHA-256 | `1d6a9ab5432efd74739f1cbefc53afb945f0726023f6f01a308e8ebb90064b52` |
 
-[下载校验文件](https://github.com/pdx418/Pebble/releases/download/v1.3.2/SHA256SUMS.txt) · [查看本地核验方法](docs/构建与测试.md#核对成品-apk)
+[下载校验文件](https://github.com/pdx418/Pebble/releases/download/v1.3.3/SHA256SUMS.txt) · [查看本地核验方法](docs/构建与测试.md#核对成品-apk)
+
+### 历史正式版 1.3.2
+
+[历史发布页](https://github.com/pdx418/Pebble/releases/tag/v1.3.2) · [旧版 APK](https://github.com/pdx418/Pebble/releases/download/v1.3.2/Pebble-1.3.2.apk) · [旧版校验文件](https://github.com/pdx418/Pebble/releases/download/v1.3.2/SHA256SUMS.txt) · [旧版使用教程](https://github.com/pdx418/Pebble/blob/v1.3.2/使用教程.md)
+
+1.3.2 改进了银行提醒晚到、重复推送和同额连付时的记账，也支持重新核实已关联后删除的微信普通付款。
 
 ### 历史正式版 1.3.1
 
